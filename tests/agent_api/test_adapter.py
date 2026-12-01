@@ -1,5 +1,6 @@
-import pytest
 from types import SimpleNamespace
+
+import pytest
 
 from evalscope.agent_api import (
     EvaluationRequest,
@@ -12,12 +13,12 @@ from evalscope.agent_api import (
     validate_evaluation,
 )
 from evalscope.agent_api.adapter import (
-    build_benchmark_task_configs,
     _classify_error,
     _has_all_expected_results,
     _merge_result_snapshots,
     _planned_sample_total,
     _stop_process,
+    build_benchmark_task_configs,
 )
 from evalscope.agent_api.contracts import BenchmarkResult, MetricResult
 from evalscope.agent_api.results import sample_summary

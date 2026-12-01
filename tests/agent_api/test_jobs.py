@@ -1,6 +1,6 @@
-import time
 import json
 import threading
+import time
 from datetime import datetime, timezone
 
 from evalscope.agent_api import EvaluationRequest, ModelTarget

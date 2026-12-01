@@ -12,13 +12,28 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from .adapter import CredentialResolver, EvaluationCancelledError, run_evaluation
+from .backends import run_agent_evaluation, run_performance_test
 from .contracts import EvaluationRequest, EvaluationResult
 from .events import EventPage, JobEventStore
+from .schemas import AgentEvaluationConfig, AgentEvaluationResult, PerformanceTestConfig, PerformanceTestResult
+
+TaskType = Literal['capability', 'agent', 'performance']
+TaskConfig = EvaluationRequest | AgentEvaluationConfig | PerformanceTestConfig
+TaskResult = EvaluationResult | AgentEvaluationResult | PerformanceTestResult
 
 JobStatus = Literal[
-    'queued', 'validating', 'loading_dataset', 'running_model', 'running_judge',
-    'scoring', 'generating_report', 'cancellation_requested',
-    'completed', 'partial_success', 'failed', 'cancelled'
+    'queued',
+    'validating',
+    'loading_dataset',
+    'running_model',
+    'running_judge',
+    'scoring',
+    'generating_report',
+    'cancellation_requested',
+    'completed',
+    'partial_success',
+    'failed',
+    'cancelled',
 ]
 BenchmarkJobStatus = Literal[
     'queued', 'running', 'cancellation_requested', 'completed', 'partial_success', 'failed', 'cancelled'
@@ -51,13 +66,17 @@ class BenchmarkJobState(BaseModel):
 class EvaluationJob(BaseModel):
     model_config = ConfigDict(extra='forbid')
     job_id: str
+    task_type: TaskType = 'capability'
     status: JobStatus
     created_at: datetime
     updated_at: datetime
     progress: JobProgress = Field(default_factory=JobProgress)
     benchmarks: List[BenchmarkJobState] = Field(default_factory=list)
-    result: Optional[EvaluationResult] = None
+    result: Optional[TaskResult] = None
     message: Optional[str] = None
+
+
+TaskJob = EvaluationJob
 
 
 class EvaluationJobManager:
@@ -70,38 +89,87 @@ class EvaluationJobManager:
         self._futures: Dict[str, Future] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._benchmark_cancel_events: Dict[str, Dict[str, threading.Event]] = {}
-        self._requests: Dict[str, EvaluationRequest] = {}
+        self._requests: Dict[str, TaskConfig] = {}
         self._event_stores: Dict[str, JobEventStore] = {}
 
     def submit(self, request: EvaluationRequest, resolver: CredentialResolver) -> str:
-        job_id = f'eval_{uuid4().hex}'
+        """Submit a capability evaluation through the legacy-compatible API."""
+
+        return self._submit_task('capability', request, resolver, job_id_prefix='eval')
+
+    def submit_task(self, task_type: TaskType, config: TaskConfig, resolver: CredentialResolver) -> str:
+        """Submit any supported task type to the shared in-process lifecycle."""
+
+        return self._submit_task(task_type, config, resolver, job_id_prefix='job')
+
+    def _submit_task(
+        self,
+        task_type: TaskType,
+        config: TaskConfig,
+        resolver: CredentialResolver,
+        *,
+        job_id_prefix: str,
+    ) -> str:
+        expected_types = {
+            'capability': EvaluationRequest,
+            'agent': AgentEvaluationConfig,
+            'performance': PerformanceTestConfig,
+        }
+        if task_type not in expected_types:
+            raise ValueError(f'unsupported task type: {task_type}')
+        if not isinstance(config, expected_types[task_type]):
+            raise TypeError(f'{task_type} tasks require {expected_types[task_type].__name__}')
+
+        job_id = f'{job_id_prefix}_{uuid4().hex}'
+        config = self._isolate_task_output(job_id, task_type, config)
         now = datetime.now(timezone.utc)
+        benchmark_ids = list(config.benchmarks) if task_type in {'capability', 'agent'} else []
         with self._lock:
-            benchmark_states = [BenchmarkJobState(benchmark_id=name) for name in request.benchmarks]
+            benchmark_states = [BenchmarkJobState(benchmark_id=name) for name in benchmark_ids]
             self._jobs[job_id] = EvaluationJob(
                 job_id=job_id,
+                task_type=task_type,
                 status='queued',
                 created_at=now,
                 updated_at=now,
                 benchmarks=benchmark_states,
             )
             self._cancel_events[job_id] = threading.Event()
-            self._benchmark_cancel_events[job_id] = {
-                name: threading.Event() for name in request.benchmarks
-            }
-            self._requests[job_id] = request
-            run_root = request.work_dir or str(Path('outputs') / 'agent-api' / job_id)
+            self._benchmark_cancel_events[job_id] = (
+                {name: threading.Event() for name in benchmark_ids} if task_type == 'capability' else {}
+            )
+            self._requests[job_id] = config
+            run_root = self._run_root(job_id, task_type, config)
             self._event_stores[job_id] = JobEventStore(job_id, run_root)
-        self._emit(job_id, 'job.queued', 'evaluation queued')
-        for name in request.benchmarks:
+        noun = 'evaluation' if task_type == 'capability' else f'{task_type} task'
+        self._emit(job_id, 'job.queued', f'{noun} queued', data={'task_type': task_type})
+        for name in benchmark_ids:
             self._emit(
                 job_id,
                 'benchmark.queued',
                 f'benchmark {name} queued',
                 data={'benchmark_id': name},
             )
-        self._futures[job_id] = self._executor.submit(self._run, job_id, request, resolver)
+        worker = self._run if task_type == 'capability' else self._run_simple_task
+        worker_args = (job_id, config, resolver) if task_type == 'capability' else (job_id, task_type, config, resolver)
+        self._futures[job_id] = self._executor.submit(worker, *worker_args)
         return job_id
+
+    @staticmethod
+    def _isolate_task_output(job_id: str, task_type: TaskType, config: TaskConfig) -> TaskConfig:
+        if task_type == 'agent' and isinstance(config, AgentEvaluationConfig):
+            return config.model_copy(update={'work_dir': str(Path(config.work_dir) / job_id)})
+        if task_type == 'performance' and isinstance(config, PerformanceTestConfig):
+            return config.model_copy(update={'output_dir': str(Path(config.output_dir) / job_id)})
+        return config
+
+    @staticmethod
+    def _run_root(job_id: str, task_type: TaskType, config: TaskConfig) -> str:
+        if task_type == 'capability':
+            return config.work_dir or str(Path('outputs') / 'agent-api' / job_id)
+        if task_type == 'agent':
+            return config.work_dir
+        return config.output_dir
 
     def _set_stage(self, job_id: str, stage: JobStatus) -> None:
         job = self.status(job_id, refresh=False)
@@ -119,7 +187,9 @@ class EvaluationJobManager:
     def _run(self, job_id: str, request: EvaluationRequest, resolver: CredentialResolver) -> None:
         try:
             result = run_evaluation(
-                request, resolver, run_id=job_id,
+                request,
+                resolver,
+                run_id=job_id,
                 cancel_event=self._cancel_events[job_id],
                 benchmark_cancel_events=self._benchmark_cancel_events[job_id],
                 stage_callback=lambda stage: self._set_stage(job_id, stage),
@@ -130,17 +200,19 @@ class EvaluationJobManager:
             total = result.sample_summary.planned or job.progress.total
             processed = result.sample_summary.processed
             percent = round(processed * 100 / total, 1) if total else job.progress.percent
-            terminal_progress = job.progress.model_copy(update={
-                'current': processed,
-                'total': total,
-                'percent': percent,
-                'total_is_estimate': False,
-                'current_benchmark': None,
-                'completed_groups': job.progress.total_groups or job.progress.completed_groups,
-                'current_group': None,
-                'current_group_benchmarks': [],
-                'stage': result.status,
-            })
+            terminal_progress = job.progress.model_copy(
+                update={
+                    'current': processed,
+                    'total': total,
+                    'percent': percent,
+                    'total_is_estimate': False,
+                    'current_benchmark': None,
+                    'completed_groups': job.progress.total_groups or job.progress.completed_groups,
+                    'current_group': None,
+                    'current_group_benchmarks': [],
+                    'stage': result.status,
+                }
+            )
             self._update(job_id, status=result.status, result=result, progress=terminal_progress)
             self._sync_benchmark_results(job_id, result)
             self._emit(
@@ -155,6 +227,79 @@ class EvaluationJobManager:
         except Exception as exc:
             self._set_terminal(job_id, 'failed', message=str(exc))
 
+    def _run_simple_task(
+        self,
+        job_id: str,
+        task_type: Literal['agent', 'performance'],
+        config: AgentEvaluationConfig | PerformanceTestConfig,
+        resolver: CredentialResolver,
+    ) -> None:
+        try:
+            self._set_stage(job_id, 'running_model')
+            self._set_simple_benchmarks(job_id, 'running')
+            if task_type == 'agent':
+                if not isinstance(config, AgentEvaluationConfig):
+                    raise TypeError('agent tasks require AgentEvaluationConfig')
+                result: TaskResult = run_agent_evaluation(config, resolver)
+            else:
+                if not isinstance(config, PerformanceTestConfig):
+                    raise TypeError('performance tasks require PerformanceTestConfig')
+                result = run_performance_test(config, resolver)
+            job = self.status(job_id, refresh=False)
+            completed = len(job.benchmarks)
+            progress = job.progress.model_copy(
+                update={
+                    'current': completed,
+                    'total': completed or None,
+                    'percent': 100.0,
+                    'total_is_estimate': False,
+                    'current_benchmark': None,
+                    'stage': 'completed',
+                }
+            )
+            self._update(job_id, status='completed', result=result, progress=progress)
+            self._set_simple_benchmarks(job_id, 'completed', result_available=True)
+            self._emit(
+                job_id,
+                'job.completed',
+                f'{task_type} task completed',
+                data={'status': 'completed', 'task_type': task_type},
+            )
+        except Exception as exc:
+            self._set_simple_benchmarks(job_id, 'failed', message=str(exc))
+            self._set_simple_terminal(job_id, 'failed', message=str(exc))
+
+    def _set_simple_benchmarks(
+        self,
+        job_id: str,
+        status: BenchmarkJobStatus,
+        *,
+        result_available: bool = False,
+        message: Optional[str] = None,
+    ) -> None:
+        job = self.status(job_id, refresh=False)
+        for state in job.benchmarks:
+            self._update_benchmark(
+                job_id,
+                state.benchmark_id,
+                status=status,
+                percent=100.0 if status == 'completed' else state.percent,
+                result_available=result_available,
+                message=message,
+            )
+
+    def _set_simple_terminal(self, job_id: str, status: JobStatus, message: Optional[str] = None) -> None:
+        job = self.status(job_id, refresh=False)
+        progress = job.progress.model_copy(update={'stage': status, 'total_is_estimate': False})
+        self._update(job_id, status=status, message=message, progress=progress)
+        self._emit(
+            job_id,
+            f'job.{status}',
+            message or f'{job.task_type} task {status}',
+            level='error' if status == 'failed' else 'warning',
+            data={'status': status, 'task_type': job.task_type},
+        )
+
     def _update(self, job_id: str, **changes) -> None:
         with self._lock:
             current = self._jobs[job_id]
@@ -166,10 +311,12 @@ class EvaluationJobManager:
         with self._lock:
             current = self._jobs[job_id]
             progress = current.progress.model_copy(update=changes)
-            self._jobs[job_id] = current.model_copy(update={
-                'progress': progress,
-                'updated_at': datetime.now(timezone.utc),
-            })
+            self._jobs[job_id] = current.model_copy(
+                update={
+                    'progress': progress,
+                    'updated_at': datetime.now(timezone.utc),
+                }
+            )
 
     def _emit(self, job_id: str, event_type: str, message: str, **kwargs) -> None:
         self._event_stores[job_id].append(event_type, message, **kwargs)
@@ -187,10 +334,12 @@ class EvaluationJobManager:
                     states.append(state)
             if not found:
                 raise KeyError(f'benchmark {benchmark_id!r} is not part of job {job_id}')
-            self._jobs[job_id] = current.model_copy(update={
-                'benchmarks': states,
-                'updated_at': datetime.now(timezone.utc),
-            })
+            self._jobs[job_id] = current.model_copy(
+                update={
+                    'benchmarks': states,
+                    'updated_at': datetime.now(timezone.utc),
+                }
+            )
 
     def _sync_benchmark_results(self, job_id: str, result: EvaluationResult) -> None:
         for item in result.benchmarks:
@@ -248,8 +397,11 @@ class EvaluationJobManager:
             total = event.get('total')
             percent = float(event.get('percent') or 0.0)
             self._update_benchmark(
-                job_id, benchmark_id,
-                current=current, total=total, percent=percent,
+                job_id,
+                benchmark_id,
+                current=current,
+                total=total,
+                percent=percent,
             )
             self._emit(
                 job_id,
@@ -275,7 +427,10 @@ class EvaluationJobManager:
             benchmark_id = event['benchmark_id']
             error = event.get('error') or {}
             self._update_benchmark(
-                job_id, benchmark_id, status='failed', result_available=True,
+                job_id,
+                benchmark_id,
+                status='failed',
+                result_available=True,
                 message=error.get('message'),
             )
             self._emit(
@@ -288,7 +443,10 @@ class EvaluationJobManager:
         elif event_name == 'benchmark_cancelled':
             benchmark_id = event['benchmark_id']
             self._update_benchmark(
-                job_id, benchmark_id, status='cancelled', result_available=True,
+                job_id,
+                benchmark_id,
+                status='cancelled',
+                result_available=True,
                 message=event.get('reason'),
             )
             self._emit(
@@ -302,13 +460,15 @@ class EvaluationJobManager:
     def _set_terminal(self, job_id: str, status: JobStatus, message: Optional[str] = None) -> None:
         self._refresh_progress(job_id)
         job = self.status(job_id, refresh=False)
-        progress = job.progress.model_copy(update={
-            'stage': status,
-            'total_is_estimate': False,
-            'current_benchmark': None,
-            'current_group': None,
-            'current_group_benchmarks': [],
-        })
+        progress = job.progress.model_copy(
+            update={
+                'stage': status,
+                'total_is_estimate': False,
+                'current_benchmark': None,
+                'current_group': None,
+                'current_group_benchmarks': [],
+            }
+        )
         self._update(job_id, status=status, message=message, progress=progress)
         self._emit(
             job_id,
@@ -387,6 +547,8 @@ class EvaluationJobManager:
 
     def _refresh_progress(self, job_id: str) -> None:
         request = self._requests[job_id]
+        if not isinstance(request, EvaluationRequest):
+            return
         root = Path(request.work_dir or Path('outputs') / 'agent-api' / job_id)
         files = list(root.glob('**/progress.json'))
         if not files:
@@ -435,26 +597,33 @@ class EvaluationJobManager:
         cancel_event = self._cancel_events.get(job_id)
         if cancel_event is not None and cancel_event.is_set():
             stage = 'cancellation_requested'
-        self._update(job_id, status=stage, progress=job.progress.model_copy(update={
-            'current': processed,
-            'total': display_total,
-            'percent': percent,
-            'total_is_estimate': total_is_estimate,
-            'current_benchmark': current_benchmark,
-            'stage': stage,
-        }))
+        self._update(
+            job_id,
+            status=stage,
+            progress=job.progress.model_copy(
+                update={
+                    'current': processed,
+                    'total': display_total,
+                    'percent': percent,
+                    'total_is_estimate': total_is_estimate,
+                    'current_benchmark': current_benchmark,
+                    'stage': stage,
+                }
+            ),
+        )
 
     def status(self, job_id: str, refresh: bool = True) -> EvaluationJob:
         with self._lock:
             if job_id not in self._jobs:
                 raise KeyError(f'unknown job_id: {job_id}')
             terminal = self._jobs[job_id].status in {'completed', 'partial_success', 'failed', 'cancelled'}
-        if refresh and not terminal:
+            task_type = self._jobs[job_id].task_type
+        if refresh and not terminal and task_type == 'capability':
             self._refresh_progress(job_id)
         with self._lock:
             return self._jobs[job_id].model_copy(deep=True)
 
-    def result(self, job_id: str) -> Optional[EvaluationResult]:
+    def result(self, job_id: str) -> Optional[TaskResult]:
         return self.status(job_id).result
 
     def cancel(self, job_id: str, benchmarks: Optional[List[str]] = None) -> bool:
@@ -463,13 +632,21 @@ class EvaluationJobManager:
         future = self._futures[job_id]
         if future.done():
             return False
+        job = self.status(job_id, refresh=False)
+        if job.task_type != 'capability':
+            if benchmarks:
+                raise ValueError('benchmark-level cancellation is only supported for capability tasks')
+            if not future.cancel():
+                return False
+            self._set_simple_benchmarks(job_id, 'cancelled', message='cancelled before execution')
+            self._set_simple_terminal(job_id, 'cancelled', message='cancelled before execution')
+            return True
         requested = list(benchmarks or [])
         if requested:
             unknown = sorted(set(requested) - set(self._benchmark_cancel_events[job_id]))
             if unknown:
                 raise KeyError(f'benchmarks not part of job {job_id}: {", ".join(unknown)}')
             accepted = False
-            job = self.status(job_id, refresh=False)
             state_by_id = {state.benchmark_id: state for state in job.benchmarks}
             for benchmark_id in requested:
                 if state_by_id[benchmark_id].status in {'completed', 'partial_success', 'failed', 'cancelled'}:
@@ -488,7 +665,6 @@ class EvaluationJobManager:
 
         self._cancel_events[job_id].set()
         self._emit(job_id, 'job.cancellation_requested', 'evaluation cancellation requested', level='warning')
-        job = self.status(job_id, refresh=False)
         self._update(job_id, status='cancellation_requested', message='cancellation requested')
         for state in job.benchmarks:
             if state.status in {'queued', 'running'}:

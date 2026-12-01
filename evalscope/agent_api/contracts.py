@@ -143,10 +143,7 @@ class EvaluationRequest(AgentApiModel):
     def _validate_benchmark_options(self):
         unknown = sorted(set(self.benchmark_options) - set(self.benchmarks))
         if unknown:
-            raise ValueError(
-                'benchmark_options contains benchmarks not selected by benchmarks: '
-                + ', '.join(unknown)
-            )
+            raise ValueError('benchmark_options contains benchmarks not selected by benchmarks: ' + ', '.join(unknown))
         for benchmark_id, options in self.benchmark_options.items():
             configured = self.dataset_args.get(benchmark_id, {}).get('subset_list')
             if options.subsets is not None and configured is not None and list(configured) != options.subsets:
@@ -221,7 +218,19 @@ class EvaluationError(AgentApiModel):
     """Structured execution error safe for an upper-level agent to inspect."""
 
     code: str
-    stage: Literal['preflight', 'validation', 'dataset_load', 'model', 'judge', 'sandbox', 'scoring', 'report', 'cleanup', 'execution', 'result']
+    stage: Literal[
+        'preflight',
+        'validation',
+        'dataset_load',
+        'model',
+        'judge',
+        'sandbox',
+        'scoring',
+        'report',
+        'cleanup',
+        'execution',
+        'result',
+    ]
     category: str = 'unknown'
     message: str
     benchmarks: List[str] = Field(default_factory=list)
