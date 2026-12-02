@@ -3,7 +3,24 @@
 本文档给出不绑定具体服务器的 Uvicorn 与 systemd 示例。部署前必须将尖括号占位符替换为实际值，
 环境文件应保存在 Git 仓库之外。
 
-## 1. 环境文件
+## 1. 安装依赖
+
+基础能力评测按项目主安装方式安装。启用 Performance 压测后端时，还必须安装：
+
+    <VENV_PATH>/bin/python -m pip install -r requirements/perf.txt
+
+如果虚拟环境由 uv 创建且没有内置 pip，则使用：
+
+    uv pip install --python <VENV_PATH>/bin/python -r requirements/perf.txt
+
+部署前可检查关键可选依赖：
+
+    <VENV_PATH>/bin/python -c "import sse_starlette; print('Performance dependencies: OK')"
+
+如果依赖缺失，/health 会把 performance 列入 unavailable_backends，提交 Performance
+任务时返回 503 PERFORMANCE_DEPENDENCY_UNAVAILABLE，不会把必然失败的任务加入队列。
+
+## 2. 环境文件
 
 在 `<CONFIG_DIR>/evalscope.env` 中配置：
 
@@ -12,6 +29,8 @@ EVALSCOPE_SERVICE_TOKEN=<随机生成的服务令牌>
 EVALSCOPE_ALLOWED_ENDPOINT_HOSTS=<模型服务主机名>
 EVALSCOPE_CREDENTIAL_MAP='{"primary-model":"MODEL_API_KEY"}'
 MODEL_API_KEY=<模型服务密钥>
+EVALSCOPE_SERVICE_REVISION=<部署的Git提交短哈希>
+EVALSCOPE_DEPLOYMENT_ENVIRONMENT=<环境名称，例如production或staging>
 ```
 
 建议仅允许服务用户读取：
@@ -20,7 +39,7 @@ MODEL_API_KEY=<模型服务密钥>
 chmod 600 <CONFIG_DIR>/evalscope.env
 ```
 
-## 2. 手动启动
+## 3. 手动启动
 
 ```bash
 cd <REPO_ROOT>
@@ -37,7 +56,7 @@ set +a
 任务状态目前保存在进程内存中，因此必须使用一个 Uvicorn worker。对外暴露服务时，应在 Uvicorn 前配置
 TLS 终止、访问控制和反向代理，不要直接把开发监听端口暴露到公网。
 
-## 3. systemd 示例
+## 4. systemd 示例
 
 创建 `/etc/systemd/system/evalscope-agent-api.service`：
 
@@ -75,7 +94,7 @@ sudo systemctl restart evalscope-agent-api
 sudo journalctl -u evalscope-agent-api -n 100 --no-pager
 ```
 
-## 4. 验证
+## 5. 验证
 
 ```bash
 export API_BASE='https://api.example.com'
@@ -87,3 +106,18 @@ curl -sS \
 ```
 
 线上文档地址为 `${API_BASE}/docs`，OpenAPI 契约地址为 `${API_BASE}/openapi.json`。
+
+健康检查会返回当前服务版本、Git revision、启动时间和后端可用性，例如：
+
+```json
+{
+  "status": "ok",
+  "service": "evalscope-agent-api",
+  "version": "0.0.0_dev",
+  "revision": "110f4d0",
+  "started_at": "2026-12-02T10:00:00Z",
+  "enabled_backends": ["capability", "agent", "performance"],
+  "unavailable_backends": {},
+  "environment": "production"
+}
+```

@@ -1,5 +1,8 @@
 """FastAPI application exposing the agent-facing evaluation API."""
 
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -14,8 +17,11 @@ from evalscope.version import __version__
 from ..adapter import EvaluationValidationError, resolve_credentials, validate_evaluation
 from ..backends import (
     AgentEvaluationValidationError,
+    PerformanceDependencyError,
     build_performance_arguments,
+    missing_performance_dependencies,
     validate_agent_evaluation,
+    validate_performance_dependencies,
 )
 from ..catalog import BenchmarkNotFoundError, get_benchmark, list_benchmarks
 from ..contracts import BenchmarkInfo, EvaluationRequest, EvaluationResult, PreflightResult
@@ -46,6 +52,22 @@ from .schemas import (
     SubmitJobResponse,
 )
 from .settings import ServiceSettings
+
+
+def _detect_revision() -> str:
+    """Resolve the current Git revision without making health depend on Git."""
+    try:
+        result = subprocess.run(
+            ['git', 'rev-parse', '--short', 'HEAD'],
+            cwd=Path(__file__).resolve().parents[3],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 'unknown'
+    return result.stdout.strip() or 'unknown'
 
 
 def _error_content(code: str, message: str, *, retryable: bool = False, details=None) -> dict:
@@ -124,7 +146,14 @@ def _validate_job_config(task_type: TaskType, config: TaskConfig, resolver) -> N
             validate_agent_evaluation(config)
             resolver(config.target.credential_ref)
             return
+        validate_performance_dependencies()
         build_performance_arguments(config, resolver)
+    except PerformanceDependencyError as exc:
+        _raise_http_error(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            'PERFORMANCE_DEPENDENCY_UNAVAILABLE',
+            str(exc),
+        )
     except CredentialReferenceError as exc:
         _raise_http_error(status.HTTP_400_BAD_REQUEST, 'CREDENTIAL_REFERENCE_UNKNOWN', str(exc))
     except CredentialUnavailableError as exc:
@@ -145,6 +174,15 @@ def create_app(
     resolver = credential_resolver or EnvironmentCredentialResolver.from_environment()
     manager = job_manager or EvaluationJobManager()
     authenticate = build_auth_dependency(resolved_settings)
+    started_at = datetime.now(timezone.utc)
+    revision = resolved_settings.service_revision or _detect_revision()
+    unavailable_backends = {}
+    missing_perf = missing_performance_dependencies()
+    if missing_perf:
+        unavailable_backends['performance'] = missing_perf
+    enabled_backends = [
+        backend for backend in ('capability', 'agent', 'performance') if backend not in unavailable_backends
+    ]
 
     application = FastAPI(
         title='EvalScope Agent API',
@@ -176,7 +214,14 @@ def create_app(
 
     @application.get('/health', response_model=HealthResponse)
     async def health() -> HealthResponse:
-        return HealthResponse(version=__version__)
+        return HealthResponse(
+            version=__version__,
+            revision=revision,
+            started_at=started_at,
+            enabled_backends=enabled_backends,
+            unavailable_backends=unavailable_backends,
+            environment=resolved_settings.deployment_environment,
+        )
 
     @router.get('/benchmarks', response_model=list[BenchmarkInfo])
     async def benchmarks(

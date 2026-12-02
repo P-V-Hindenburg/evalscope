@@ -783,7 +783,9 @@ class EvaluationJobManager:
         if latest.get('stage'):
             stage, current_benchmark = self._progress_stage(latest, request, job.status)
         else:
-            stage, current_benchmark = self._log_progress_fallback(root, job.status, judge_enabled=request.judge is not None)
+            stage, current_benchmark = self._log_progress_fallback(
+                root, job.status, judge_enabled=request.judge is not None
+            )
             # Older EvalScope releases only persist the loading event while
             # prediction is in progress. Once the global processed count moves
             # beyond finalized reports, the current benchmark is generating.

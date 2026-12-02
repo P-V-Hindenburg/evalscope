@@ -2,7 +2,7 @@
 
 import os
 from dataclasses import dataclass
-from typing import FrozenSet
+from typing import FrozenSet, Optional
 
 
 @dataclass(frozen=True)
@@ -11,6 +11,8 @@ class ServiceSettings:
 
     service_token: str
     allowed_endpoint_hosts: FrozenSet[str]
+    service_revision: Optional[str] = None
+    deployment_environment: Optional[str] = None
 
     @classmethod
     def from_environment(cls) -> 'ServiceSettings':
@@ -24,4 +26,6 @@ class ServiceSettings:
         return cls(
             service_token=os.getenv('EVALSCOPE_SERVICE_TOKEN', ''),
             allowed_endpoint_hosts=frozenset(hosts),
+            service_revision=os.getenv('EVALSCOPE_SERVICE_REVISION') or None,
+            deployment_environment=os.getenv('EVALSCOPE_DEPLOYMENT_ENVIRONMENT') or None,
         )

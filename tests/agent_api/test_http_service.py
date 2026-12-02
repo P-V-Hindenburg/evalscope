@@ -85,7 +85,20 @@ def test_health_does_not_require_authentication():
     response = _client().get('/health')
 
     assert response.status_code == 200
-    assert response.json()['service'] == 'evalscope-agent-api'
+    body = response.json()
+    assert body['service'] == 'evalscope-agent-api'
+    assert body['revision']
+    assert body['started_at']
+    assert 'capability' in body['enabled_backends']
+    assert 'agent' in body['enabled_backends']
+
+
+def test_health_reports_missing_performance_dependency(monkeypatch):
+    app_module = __import__('evalscope.agent_api.service.app', fromlist=[''])
+    monkeypatch.setattr(app_module, 'missing_performance_dependencies', lambda: ['sse_starlette'])
+    body = _client().get('/health').json()
+    assert 'performance' not in body['enabled_backends']
+    assert body['unavailable_backends'] == {'performance': ['sse_starlette']}
 
 
 def test_agent_routes_require_service_token():

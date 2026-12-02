@@ -666,7 +666,9 @@ def run_evaluation(
                 item = next((value for value in group if value.benchmark_id == benchmark_id), None)
                 current = item.processed_samples if item is not None else None
                 total = item.requested_samples if item is not None else None
-                terminal_event = 'benchmark_failed' if item is not None and item.status == 'failed' else 'benchmark_completed'
+                terminal_event = (
+                    'benchmark_failed' if item is not None and item.status == 'failed' else 'benchmark_completed'
+                )
                 payload = {
                     'event': terminal_event,
                     'benchmark_id': benchmark_id,

@@ -163,6 +163,11 @@ class HealthResponse(HttpApiModel):
     status: Literal['ok'] = 'ok'
     service: str = 'evalscope-agent-api'
     version: str
+    revision: str
+    started_at: datetime
+    enabled_backends: List[TaskType]
+    unavailable_backends: Dict[TaskType, List[str]] = Field(default_factory=dict)
+    environment: Optional[str] = None
 
 
 class SubmitEvaluationResponse(HttpApiModel):

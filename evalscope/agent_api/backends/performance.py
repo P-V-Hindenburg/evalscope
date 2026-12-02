@@ -1,6 +1,7 @@
 """Performance benchmark execution without HTTP or task-lifecycle dependencies."""
 
 from dataclasses import asdict, is_dataclass
+from importlib.util import find_spec
 from typing import Any, Callable
 
 from pydantic import BaseModel, SecretStr
@@ -16,6 +17,23 @@ from evalscope.perf.arguments import Arguments
 from evalscope.utils.uri_utils import validate_http_endpoint
 
 CredentialResolver = Callable[[str], str | SecretStr]
+
+
+class PerformanceDependencyError(RuntimeError):
+    """Raised when the optional EvalScope Perf runtime is not installed."""
+
+
+def missing_performance_dependencies() -> list[str]:
+    """Return optional modules required by the Perf execution path."""
+    return [module for module in ('sse_starlette',) if find_spec(module) is None]
+
+
+def validate_performance_dependencies() -> None:
+    missing = missing_performance_dependencies()
+    if missing:
+        raise PerformanceDependencyError(
+            'missing Performance dependencies: ' + ', '.join(missing) + '; install requirements/perf.txt'
+        )
 
 
 def _run_perf_benchmark(arguments: Arguments) -> Any:
@@ -91,6 +109,7 @@ def run_performance_test(
 ) -> PerformanceTestResult:
     """Run EvalScope Perf and return a transport-neutral, secret-free result."""
 
+    validate_performance_dependencies()
     arguments = build_performance_arguments(config, credential_resolver)
     summary = _serialize(_run_perf_benchmark(arguments))
     return PerformanceTestResult(

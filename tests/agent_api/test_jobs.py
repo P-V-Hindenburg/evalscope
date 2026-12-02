@@ -4,9 +4,8 @@ import time
 from datetime import datetime, timezone
 
 from evalscope.agent_api import EvaluationRequest, ModelTarget
-from evalscope.agent_api.jobs import EvaluationJob, EvaluationJobManager, JobProgress
 from evalscope.agent_api.events import JobEventStore
-from evalscope.agent_api.jobs import BenchmarkJobState
+from evalscope.agent_api.jobs import BenchmarkJobState, EvaluationJob, EvaluationJobManager, JobProgress
 
 
 def test_cancel_queued_job():

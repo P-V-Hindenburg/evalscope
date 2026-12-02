@@ -228,3 +228,29 @@ def test_running_simple_job_reports_cancellation_limit() -> None:
 
     assert response.status_code == 409
     assert response.json()['error']['code'] == 'JOB_CANCELLATION_NOT_AVAILABLE'
+
+
+def test_performance_dependency_failure_is_rejected_before_queueing(monkeypatch) -> None:
+    manager = UnifiedJobManager()
+    app_module = importlib.import_module('evalscope.agent_api.service.app')
+    dependency_error = importlib.import_module(
+        'evalscope.agent_api.backends'
+    ).PerformanceDependencyError
+    monkeypatch.setattr(
+        app_module,
+        'validate_performance_dependencies',
+        lambda: (_ for _ in ()).throw(
+            dependency_error('missing Performance dependencies: sse_starlette')
+        ),
+    )
+    response = _client(manager).post(
+        '/v1/jobs',
+        headers=_headers(),
+        json={
+            'task_type': 'performance',
+            'config': {'target': _target(), 'number': 1, 'parallel': 1},
+        },
+    )
+    assert response.status_code == 503
+    assert response.json()['error']['code'] == 'PERFORMANCE_DEPENDENCY_UNAVAILABLE'
+    assert manager.submitted is None
