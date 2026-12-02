@@ -236,38 +236,201 @@ class EvaluationJobManager:
     ) -> None:
         try:
             self._set_stage(job_id, 'running_model')
-            self._set_simple_benchmarks(job_id, 'running')
             if task_type == 'agent':
                 if not isinstance(config, AgentEvaluationConfig):
                     raise TypeError('agent tasks require AgentEvaluationConfig')
-                result: TaskResult = run_agent_evaluation(config, resolver)
+                result: TaskResult = run_agent_evaluation(
+                    config,
+                    resolver,
+                    progress_callback=lambda event: self._apply_agent_progress_event(job_id, event),
+                )
+                terminal_status = result.status
+                total = len(config.benchmarks)
+                self._sync_agent_results(job_id, result)
             else:
                 if not isinstance(config, PerformanceTestConfig):
                     raise TypeError('performance tasks require PerformanceTestConfig')
+                total = self._performance_request_total(config)
+                self._update_progress(job_id, current=0, total=total, percent=0.0, total_is_estimate=False)
+                self._emit(
+                    job_id,
+                    'performance.started',
+                    'performance test started',
+                    data={'total_requests': total},
+                )
                 result = run_performance_test(config, resolver)
+                terminal_status = 'completed'
+                total = self._performance_completed_requests(result)
             job = self.status(job_id, refresh=False)
-            completed = len(job.benchmarks)
+            completed = total or 0
             progress = job.progress.model_copy(
                 update={
                     'current': completed,
-                    'total': completed or None,
-                    'percent': 100.0,
+                    'total': total,
+                    'percent': 100.0 if total is not None else 0.0,
                     'total_is_estimate': False,
                     'current_benchmark': None,
-                    'stage': 'completed',
+                    'completed_groups': len(config.benchmarks) if task_type == 'agent' else 0,
+                    'current_group': None,
+                    'current_group_benchmarks': [],
+                    'stage': terminal_status,
                 }
             )
-            self._update(job_id, status='completed', result=result, progress=progress)
-            self._set_simple_benchmarks(job_id, 'completed', result_available=True)
+            self._update(job_id, status=terminal_status, result=result, progress=progress)
             self._emit(
                 job_id,
-                'job.completed',
-                f'{task_type} task completed',
-                data={'status': 'completed', 'task_type': task_type},
+                'job.progress_updated',
+                f'{task_type} task progress updated',
+                data={
+                    'current': completed,
+                    'total': total,
+                    'percent': 100.0 if total is not None else 0.0,
+                    'task_type': task_type,
+                },
+            )
+            self._emit(
+                job_id,
+                f'job.{terminal_status}',
+                f'{task_type} task {terminal_status}',
+                level='error'
+                if terminal_status == 'failed'
+                else 'warning'
+                if terminal_status == 'partial_success'
+                else 'info',
+                data={'status': terminal_status, 'task_type': task_type},
             )
         except Exception as exc:
-            self._set_simple_benchmarks(job_id, 'failed', message=str(exc))
+            if task_type == 'agent':
+                self._set_unfinished_benchmarks_failed(job_id, str(exc))
             self._set_simple_terminal(job_id, 'failed', message=str(exc))
+
+    @staticmethod
+    def _performance_request_total(config: PerformanceTestConfig) -> int:
+        numbers = config.number if isinstance(config.number, list) else [config.number]
+        return sum(numbers)
+
+    @staticmethod
+    def _performance_completed_requests(result: PerformanceTestResult) -> Optional[int]:
+        total = 0
+        found = False
+        for run in result.summary.values():
+            if not isinstance(run, dict):
+                continue
+            metrics = run.get('metrics')
+            if not isinstance(metrics, dict):
+                continue
+            value = metrics.get('total_requests')
+            if value is None:
+                value = metrics.get('Total Requests')
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            total += int(value)
+            found = True
+        return total if found else None
+
+    def _apply_agent_progress_event(self, job_id: str, event: dict) -> None:
+        event_name = event.get('event')
+        if event_name == 'plan':
+            total = int(event.get('total_benchmarks') or 0)
+            self._update_progress(
+                job_id,
+                current=0,
+                total=total,
+                percent=0.0,
+                total_is_estimate=False,
+                total_groups=total,
+            )
+            return
+
+        benchmark_id = event['benchmark_id']
+        index = int(event.get('benchmark_index') or 0)
+        total = int(event.get('total_benchmarks') or 0)
+        if event_name == 'benchmark_started':
+            self._update_benchmark(job_id, benchmark_id, status='running')
+            self._update_progress(
+                job_id,
+                current_benchmark=benchmark_id,
+                current_group=index,
+                current_group_benchmarks=[benchmark_id],
+            )
+            self._emit(
+                job_id,
+                'benchmark.started',
+                f'benchmark {benchmark_id} started',
+                data={'benchmark_id': benchmark_id, 'benchmark_index': index, 'total_benchmarks': total},
+            )
+            return
+
+        completed = index
+        percent = round(completed * 100 / total, 1) if total else 0.0
+        if event_name == 'benchmark_completed':
+            self._update_benchmark(job_id, benchmark_id, status='completed', percent=100.0)
+            event_type = 'benchmark.completed'
+            level = 'info'
+            message = f'benchmark {benchmark_id} completed'
+            data = {'benchmark_id': benchmark_id}
+        elif event_name == 'benchmark_failed':
+            error = event.get('error') or {}
+            self._update_benchmark(
+                job_id,
+                benchmark_id,
+                status='failed',
+                percent=100.0,
+                message=error.get('message'),
+            )
+            event_type = 'benchmark.failed'
+            level = 'error'
+            message = f'benchmark {benchmark_id} failed'
+            data = {'benchmark_id': benchmark_id, 'error': error}
+        else:
+            return
+
+        self._update_progress(
+            job_id,
+            current=completed,
+            total=total,
+            percent=percent,
+            completed_groups=completed,
+            current_benchmark=None,
+            current_group=None,
+            current_group_benchmarks=[],
+        )
+        self._emit(job_id, event_type, message, level=level, data=data)
+        self._emit(
+            job_id,
+            'job.progress_updated',
+            'agent task progress updated',
+            data={
+                'current': completed,
+                'total': total,
+                'percent': percent,
+                'current_benchmark': None,
+                'task_type': 'agent',
+            },
+        )
+
+    def _sync_agent_results(self, job_id: str, result: AgentEvaluationResult) -> None:
+        for state in self.status(job_id, refresh=False).benchmarks:
+            error = result.errors.get(state.benchmark_id)
+            succeeded = state.benchmark_id in result.summary
+            status: BenchmarkJobStatus = 'completed' if succeeded and error is None else 'failed'
+            message = error.message if error else None
+            if not succeeded and error is None:
+                message = 'agent backend returned no result for this benchmark'
+            self._update_benchmark(
+                job_id,
+                state.benchmark_id,
+                status=status,
+                percent=100.0,
+                result_available=True,
+                message=message,
+            )
+
+    def _set_unfinished_benchmarks_failed(self, job_id: str, message: str) -> None:
+        job = self.status(job_id, refresh=False)
+        for state in job.benchmarks:
+            if state.status in {'queued', 'running'}:
+                self._update_benchmark(job_id, state.benchmark_id, status='failed', message=message)
 
     def _set_simple_benchmarks(
         self,

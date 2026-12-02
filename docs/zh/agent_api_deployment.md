@@ -1,0 +1,89 @@
+# 统一 Agent API 部署示例
+
+本文档给出不绑定具体服务器的 Uvicorn 与 systemd 示例。部署前必须将尖括号占位符替换为实际值，
+环境文件应保存在 Git 仓库之外。
+
+## 1. 环境文件
+
+在 `<CONFIG_DIR>/evalscope.env` 中配置：
+
+```ini
+EVALSCOPE_SERVICE_TOKEN=<随机生成的服务令牌>
+EVALSCOPE_ALLOWED_ENDPOINT_HOSTS=<模型服务主机名>
+EVALSCOPE_CREDENTIAL_MAP='{"primary-model":"MODEL_API_KEY"}'
+MODEL_API_KEY=<模型服务密钥>
+```
+
+建议仅允许服务用户读取：
+
+```bash
+chmod 600 <CONFIG_DIR>/evalscope.env
+```
+
+## 2. 手动启动
+
+```bash
+cd <REPO_ROOT>
+set -a
+source <CONFIG_DIR>/evalscope.env
+set +a
+
+<VENV_PATH>/bin/python -m uvicorn evalscope.agent_api.service.app:app \
+  --host <LISTEN_HOST> \
+  --port <LISTEN_PORT> \
+  --workers 1
+```
+
+任务状态目前保存在进程内存中，因此必须使用一个 Uvicorn worker。对外暴露服务时，应在 Uvicorn 前配置
+TLS 终止、访问控制和反向代理，不要直接把开发监听端口暴露到公网。
+
+## 3. systemd 示例
+
+创建 `/etc/systemd/system/evalscope-agent-api.service`：
+
+```ini
+[Unit]
+Description=EvalScope Unified Agent FastAPI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<SERVICE_USER>
+WorkingDirectory=<REPO_ROOT>
+EnvironmentFile=<CONFIG_DIR>/evalscope.env
+ExecStart=<VENV_PATH>/bin/python -m uvicorn evalscope.agent_api.service.app:app --host <LISTEN_HOST> --port <LISTEN_PORT> --workers 1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+加载并启动：
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now evalscope-agent-api
+sudo systemctl status evalscope-agent-api --no-pager
+```
+
+更新代码或环境变量后重启：
+
+```bash
+sudo systemctl restart evalscope-agent-api
+sudo journalctl -u evalscope-agent-api -n 100 --no-pager
+```
+
+## 4. 验证
+
+```bash
+export API_BASE='https://api.example.com'
+
+curl -sS "$API_BASE/health"
+curl -sS \
+  -H "Authorization: Bearer $EVALSCOPE_SERVICE_TOKEN" \
+  "$API_BASE/v1/jobs/<JOB_ID>"
+```
+
+线上文档地址为 `${API_BASE}/docs`，OpenAPI 契约地址为 `${API_BASE}/openapi.json`。

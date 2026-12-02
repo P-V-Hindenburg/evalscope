@@ -2,12 +2,13 @@
 
 import os
 import re
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from pydantic import BaseModel, SecretStr
 
 from evalscope import TaskConfig, __version__, run_task
 from evalscope.agent_api.schemas.agent import (
+    AgentBenchmarkError,
     AgentEvaluationArtifacts,
     AgentEvaluationConfig,
     AgentEvaluationProvenance,
@@ -17,6 +18,7 @@ from evalscope.utils.resource_utils import load_benchmark_data
 from evalscope.utils.uri_utils import validate_http_endpoint
 
 CredentialResolver = Callable[[str], str | SecretStr]
+ProgressCallback = Callable[[Dict[str, Any]], None]
 
 
 class AgentEvaluationValidationError(ValueError):
@@ -127,19 +129,71 @@ def build_agent_task_configs(
 def run_agent_evaluation(
     config: AgentEvaluationConfig,
     credential_resolver: CredentialResolver,
+    progress_callback: Optional[ProgressCallback] = None,
 ) -> AgentEvaluationResult:
     """Run Agent benchmarks through EvalScope and return a transport-neutral result."""
 
     task_configs = build_agent_task_configs(config, credential_resolver)
     summary = {}
+    errors = {}
     benchmark_roots = {}
-    for task_config in task_configs:
+    total = len(task_configs)
+    if progress_callback:
+        progress_callback({'event': 'plan', 'total_benchmarks': total})
+    for index, task_config in enumerate(task_configs, start=1):
         benchmark_id = task_config.datasets[0]
-        summary[benchmark_id] = _serialize(run_task(task_config))
         benchmark_roots[benchmark_id] = task_config.work_dir
+        if progress_callback:
+            progress_callback(
+                {
+                    'event': 'benchmark_started',
+                    'benchmark_id': benchmark_id,
+                    'benchmark_index': index,
+                    'total_benchmarks': total,
+                }
+            )
+        try:
+            summary[benchmark_id] = _serialize(run_task(task_config))
+        except Exception as exc:
+            message = str(exc)
+            api_key = task_config.api_key
+            if isinstance(api_key, SecretStr):
+                secret = api_key.get_secret_value()
+                if secret:
+                    message = message.replace(secret, '**********')
+            errors[benchmark_id] = AgentBenchmarkError(error_type=type(exc).__name__, message=message)
+            if progress_callback:
+                progress_callback(
+                    {
+                        'event': 'benchmark_failed',
+                        'benchmark_id': benchmark_id,
+                        'benchmark_index': index,
+                        'total_benchmarks': total,
+                        'error': errors[benchmark_id].model_dump(mode='json'),
+                    }
+                )
+            continue
+        if progress_callback:
+            progress_callback(
+                {
+                    'event': 'benchmark_completed',
+                    'benchmark_id': benchmark_id,
+                    'benchmark_index': index,
+                    'total_benchmarks': total,
+                }
+            )
+
+    if not errors:
+        status = 'completed'
+    elif summary:
+        status = 'partial_success'
+    else:
+        status = 'failed'
 
     return AgentEvaluationResult(
+        status=status,
         summary=summary,
+        errors=errors,
         artifacts=AgentEvaluationArtifacts(root=config.work_dir, benchmark_roots=benchmark_roots),
         provenance=AgentEvaluationProvenance(
             evalscope_version=__version__,

@@ -20,25 +20,18 @@
 
 ## 1. 服务地址与在线文档
 
-当前服务器部署：
-
-```text
-FastAPI:       http://127.0.0.1:8802
-本地模型服务: http://127.0.0.1:8801
-```
-
-服务仅监听服务器回环地址。需要在服务器本机调用，或通过 SSH 端口转发访问。
+本文档使用占位地址，不绑定具体服务器。部署完成后设置实际 API 地址：
 
 ```bash
-export API_BASE='http://127.0.0.1:8802'
+export API_BASE='https://api.example.com'
 ```
 
 FastAPI 自动生成的在线文档：
 
 ```text
-Swagger UI: http://127.0.0.1:8802/docs
-ReDoc:      http://127.0.0.1:8802/redoc
-OpenAPI:    http://127.0.0.1:8802/openapi.json
+Swagger UI: ${API_BASE}/docs
+ReDoc:      ${API_BASE}/redoc
+OpenAPI:    ${API_BASE}/openapi.json
 ```
 
 健康检查不需要认证：
@@ -65,35 +58,35 @@ curl -sS "$API_BASE/health"
 Authorization: Bearer <EVALSCOPE_SERVICE_TOKEN>
 ```
 
-服务器当前环境文件位于仓库外：
+环境文件应位于仓库外，例如：
 
 ```text
-/home/evalagent/zhq/evalscope.env
+/path/to/evalscope.env
 ```
 
 示例配置：
 
 ```ini
 EVALSCOPE_SERVICE_TOKEN=<随机生成的服务令牌>
-EVALSCOPE_ALLOWED_ENDPOINT_HOSTS=127.0.0.1,localhost
-EVALSCOPE_CREDENTIAL_MAP='{"local":"LOCAL_MODEL_API_KEY"}'
-LOCAL_MODEL_API_KEY=EMPTY
+EVALSCOPE_ALLOWED_ENDPOINT_HOSTS=model.example.com
+EVALSCOPE_CREDENTIAL_MAP='{"primary-model":"MODEL_API_KEY"}'
+MODEL_API_KEY=<模型服务密钥>
 ```
 
 - `EVALSCOPE_SERVICE_TOKEN`：调用 FastAPI 使用的服务令牌。
 - `EVALSCOPE_ALLOWED_ENDPOINT_HOSTS`：模型和 Judge 地址的主机白名单。
 - `EVALSCOPE_CREDENTIAL_MAP`：将请求中的逻辑凭据名映射到服务端环境变量。
-- `LOCAL_MODEL_API_KEY`：本地 OpenAI 兼容服务的占位密钥；真实外部 API 应配置真实密钥。
+- `MODEL_API_KEY`：模型服务密钥；变量名可以调整，但必须与凭据映射一致。
 
 加载调用变量：
 
 ```bash
 set -a
-source /home/evalagent/zhq/evalscope.env
+source /path/to/evalscope.env
 set +a
 
-export API_BASE='http://127.0.0.1:8802'
-export PYTHON='/home/evalagent/venvs/myenv/bin/python'
+export API_BASE='https://api.example.com'
+export PYTHON='/path/to/venv/bin/python'
 ```
 
 不要在请求 JSON、代码、文档、日志或 Git 提交中写入真实 API Key。调用方只传
@@ -176,13 +169,13 @@ capability 和 agent 使用相同的目标模型字段：
 | `eval_type` | string | 否 | 默认 `openai_api` |
 | `modality` | string | 否 | `text` 或 `multimodal`，默认 `text` |
 
-本地 Qwen 目标示例：
+模型目标示例：
 
 ```json
 {
-  "model_id": "/home/evalagent/zhq/models/Qwen2.5-0.5B-Instruct",
-  "api_url": "http://127.0.0.1:8801/v1/chat/completions",
-  "credential_ref": "local",
+  "model_id": "example-model",
+  "api_url": "https://model.example.com/v1/chat/completions",
+  "credential_ref": "primary-model",
   "eval_type": "openai_api",
   "modality": "text"
 }
@@ -202,9 +195,9 @@ RESPONSE=$(curl -sS -X POST "$API_BASE/v1/jobs" \
     "task_type": "capability",
     "config": {
       "target": {
-        "model_id": "/home/evalagent/zhq/models/Qwen2.5-0.5B-Instruct",
-        "api_url": "http://127.0.0.1:8801/v1/chat/completions",
-        "credential_ref": "local",
+        "model_id": "example-model",
+        "api_url": "https://model.example.com/v1/chat/completions",
+        "credential_ref": "primary-model",
         "eval_type": "openai_api",
         "modality": "text"
       },
@@ -272,9 +265,9 @@ RESPONSE=$(curl -sS -X POST "$API_BASE/v1/jobs" \
     "task_type": "agent",
     "config": {
       "target": {
-        "model_id": "/home/evalagent/zhq/models/Qwen2.5-0.5B-Instruct",
-        "api_url": "http://127.0.0.1:8801/v1/chat/completions",
-        "credential_ref": "local",
+        "model_id": "example-model",
+        "api_url": "https://model.example.com/v1/chat/completions",
+        "credential_ref": "primary-model",
         "eval_type": "openai_api"
       },
       "benchmarks": ["general_fc"],
@@ -338,9 +331,9 @@ RESPONSE=$(curl -sS -X POST "$API_BASE/v1/jobs" \
     "task_type": "performance",
     "config": {
       "target": {
-        "model_id": "/home/evalagent/zhq/models/Qwen2.5-0.5B-Instruct",
-        "api_url": "http://127.0.0.1:8801/v1/chat/completions",
-        "credential_ref": "local",
+        "model_id": "example-model",
+        "api_url": "https://model.example.com/v1/chat/completions",
+        "credential_ref": "primary-model",
         "api": "openai"
       },
       "dataset": "openqa",
@@ -416,21 +409,39 @@ curl -sS \
   "created_at": "2026-12-01T09:00:00Z",
   "updated_at": "2026-12-01T09:00:01Z",
   "progress": {
-    "current": 0,
-    "total": null,
-    "percent": 0.0,
+    "current": 1,
+    "total": 3,
+    "percent": 33.3,
     "total_is_estimate": false,
-    "current_benchmark": null,
-    "completed_groups": 0,
-    "total_groups": null,
-    "current_group": null,
-    "current_group_benchmarks": [],
+    "current_benchmark": "tau2_bench",
+    "completed_groups": 1,
+    "total_groups": 3,
+    "current_group": 2,
+    "current_group_benchmarks": ["tau2_bench"],
     "stage": "running_model"
   },
   "benchmarks": [
     {
       "benchmark_id": "general_fc",
+      "status": "completed",
+      "current": 0,
+      "total": null,
+      "percent": 100.0,
+      "result_available": false,
+      "message": null
+    },
+    {
+      "benchmark_id": "tau2_bench",
       "status": "running",
+      "current": 0,
+      "total": null,
+      "percent": 0.0,
+      "result_available": false,
+      "message": null
+    },
+    {
+      "benchmark_id": "tau3_bench",
+      "status": "queued",
       "current": 0,
       "total": null,
       "percent": 0.0,
@@ -461,6 +472,16 @@ cancelled
 ```
 
 终态为 `completed`、`partial_success`、`failed` 或 `cancelled`。客户端轮询间隔建议为 2 秒。
+
+进度字段按任务类型解释：
+
+- `capability`：`current/total` 表示已处理样本数和计划样本数。
+- `agent`：`current/total` 表示已结束和总 Benchmark 数；Benchmark 按请求顺序执行，未开始项保持
+  `queued`，当前项为 `running`，结束后分别进入 `completed` 或 `failed`。单项失败不会阻止后续项，
+  有成功也有失败时任务终态为 `partial_success`。
+- `performance`：运行中的 `total` 为配置中各轮 `number` 的计划总和。第一版底层 Perf 尚未提供逐请求回调，
+  因此运行中 `current=0`、`percent=0`；终态从 Perf 指标汇总实际请求数并更新 `current/total`。如果底层结果
+  没有请求计数字段，则返回 `current=0`、`total=null`、`percent=0`，只通过 `stage` 表示任务已结束。
 
 ```bash
 while true; do
@@ -527,27 +548,37 @@ curl -sS \
 ```json
 {
   "task_type": "agent",
+  "status": "partial_success",
   "summary": {
-    "general_fc": {}
+    "tau2_bench": {}
+  },
+  "errors": {
+    "general_fc": {
+      "error_type": "RuntimeError",
+      "message": "benchmark execution failed"
+    }
   },
   "artifacts": {
     "root": "outputs/agent_evaluation/job_...",
     "benchmark_roots": {
-      "general_fc": "outputs/agent_evaluation/job_.../general_fc"
+      "general_fc": "outputs/agent_evaluation/job_.../general_fc",
+      "tau2_bench": "outputs/agent_evaluation/job_.../tau2_bench"
     }
   },
   "provenance": {
     "evalscope_version": "0.0.0_dev",
-    "model_id": "/path/to/model",
-    "api_url": "http://127.0.0.1:8801/v1/chat/completions",
+    "model_id": "example-model",
+    "api_url": "https://model.example.com/v1/chat/completions",
     "eval_type": "openai_api",
     "dataset_hub": "modelscope",
-    "benchmarks": ["general_fc"]
+    "benchmarks": ["general_fc", "tau2_bench"]
   }
 }
 ```
 
-`summary` 保留 EvalScope 原始结构，其中包含指标、样本数和性能统计。`general_fc` 常见指标为
+`summary` 按 Benchmark 保存成功结果，`errors` 按 Benchmark 保存失败类型和脱敏消息。`status` 在全部成功时
+为 `completed`，部分成功时为 `partial_success`，全部失败时为 `failed`。`summary` 保留 EvalScope 原始结构，
+其中包含指标、样本数和性能统计。`general_fc` 常见指标为
 `tool_call_f1`、`schema_accuracy`、`count_finish_reason_tool_call` 和
 `count_successful_tool_call`。
 
@@ -578,8 +609,8 @@ curl -sS \
   },
   "provenance": {
     "evalscope_version": "0.0.0_dev",
-    "model_id": "/path/to/model",
-    "api_url": "http://127.0.0.1:8801/v1/chat/completions",
+    "model_id": "example-model",
+    "api_url": "https://model.example.com/v1/chat/completions",
     "api": "openai",
     "dataset": "openqa"
   }
@@ -639,6 +670,10 @@ curl -sS \
 - `has_more=true` 时应继续读取下一页。
 - 游标早于保留历史时返回 HTTP 410 `EVENT_CURSOR_EXPIRED`。
 - 游标超过最新事件时返回 HTTP 409 `EVENT_CURSOR_AHEAD`。
+
+Agent 任务会发布 `benchmark.started`、`benchmark.completed`、`benchmark.failed` 和
+`job.progress_updated`，事件数据包含 Benchmark ID、顺序和总数。Performance 第一版发布
+`performance.started` 以及任务终态事件；底层 Perf 暂无逐请求回调，因此不会发布不准确的逐请求事件。
 
 ## 11. 取消任务
 
@@ -709,9 +744,9 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
   -H 'Content-Type: application/json' \
   -d '{
     "target": {
-      "model_id": "/home/evalagent/zhq/models/Qwen2.5-0.5B-Instruct",
-      "api_url": "http://127.0.0.1:8801/v1/chat/completions",
-      "credential_ref": "local",
+      "model_id": "example-model",
+      "api_url": "https://model.example.com/v1/chat/completions",
+      "credential_ref": "primary-model",
       "eval_type": "openai_api",
       "modality": "text"
     },
@@ -757,24 +792,11 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
 | 503 | `ENDPOINT_ALLOWLIST_NOT_CONFIGURED` | 服务端未配置端点白名单 |
 | 503 | `CREDENTIAL_UNAVAILABLE` | 已登记凭据没有对应环境变量值 |
 
-## 14. systemd 运维
+## 14. 部署参考
 
-服务单元：
-
-```text
-/etc/systemd/system/evalscope-agent-api.service
-```
-
-常用命令：
-
-```bash
-sudo systemctl status evalscope-agent-api --no-pager
-sudo systemctl restart evalscope-agent-api
-sudo systemctl is-enabled evalscope-agent-api
-sudo journalctl -u evalscope-agent-api -n 100 --no-pager
-```
-
-服务已配置开机启动和异常退出自动重启。修改环境文件后必须重启服务才能生效。
+公共接口不依赖固定目录、端口或进程管理方式。Uvicorn 与 systemd 的可替换占位符示例见
+[统一 Agent API 部署示例](agent_api_deployment.md)。生产环境应由部署方决定监听地址、端口、用户、
+虚拟环境和环境文件位置。
 
 ## 15. 当前限制
 
@@ -784,17 +806,11 @@ sudo journalctl -u evalscope-agent-api -n 100 --no-pager
 - `artifacts` 返回服务器本地路径，尚未提供远程文件下载接口。
 - 客户端不能指定服务端数据路径、Tokenizer 路径或输出目录。
 - 事件通过游标轮询获取，当前不提供 Webhook 或 SSE。
+- Agent 第一版提供当前 Benchmark、已结束 Benchmark 数和逐项终态事件，不提供逐样本实时进度。
+- Performance 第一版只提供任务开始与终态事件，不提供逐请求实时进度；终态数量从 Perf 结果指标汇总。
 - 小样本用于验证链路，不应作为正式模型能力或性能结论。
 
 ## 16. 已验证链路
 
-当前服务器已完成以下真实验收：
-
-| 任务 | 模型 | 测试 | 结果 |
-|---|---|---|---|
-| `capability` | 本地 Qwen2.5-0.5B-Instruct | GSM8K，1 条样本 | `completed` |
-| `agent` | 本地 Qwen2.5-0.5B-Instruct | general_fc/default，1 条样本 | `completed`，指标结构完整 |
-| `performance` | 本地 Qwen2.5-0.5B-Instruct | 5 请求，并发 2，流式 | 5 成功、0 失败 |
-
-这说明统一 FastAPI 的提交、状态、事件、结果和本地模型调用链路已贯通。正式上线前仍应运行
-自动化回归测试和更大规模的代表性任务。
+真实小规模回归的配置和脱敏结果记录见[统一 Agent API 验证记录](agent_api_validation.md)。验证记录只说明
+接口链路是否贯通，不作为正式模型能力或性能结论。

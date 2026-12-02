@@ -107,10 +107,19 @@ class AgentEvaluationProvenance(AgentApiModel):
     benchmarks: List[str]
 
 
+class AgentBenchmarkError(AgentApiModel):
+    """Failure details for one Agent benchmark execution."""
+
+    error_type: str
+    message: str
+
+
 class AgentEvaluationResult(AgentApiModel):
     """Structured result returned to the unified FastAPI task lifecycle."""
 
     task_type: Literal['agent'] = 'agent'
+    status: Literal['completed', 'partial_success', 'failed'] = 'completed'
     summary: Dict[str, Any]
+    errors: Dict[str, AgentBenchmarkError] = Field(default_factory=dict)
     artifacts: AgentEvaluationArtifacts
     provenance: AgentEvaluationProvenance

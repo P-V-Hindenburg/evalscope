@@ -42,6 +42,8 @@ user_guides/sandbox.md
 user_guides/agent/index.md
 user_guides/service.md
 agent_api_http.md
+agent_api_deployment.md
+agent_api_validation.md
 :::
 
 :::{toctree}
