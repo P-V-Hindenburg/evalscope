@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 
 from evalscope.agent_api import EvaluationRequest, ModelTarget
 from evalscope.agent_api.jobs import EvaluationJob, EvaluationJobManager, JobProgress
+from evalscope.agent_api.events import JobEventStore
+from evalscope.agent_api.jobs import BenchmarkJobState
 
 
 def test_cancel_queued_job():
@@ -294,3 +296,82 @@ def test_old_progress_detects_generation_after_loading_event(tmp_path):
 
     assert job.status == 'running_model'
     assert job.progress.current_benchmark == 'gsm8k'
+
+
+def test_terminal_benchmark_event_updates_counts_before_status(tmp_path):
+    manager = EvaluationJobManager(max_workers=1)
+    request = EvaluationRequest(
+        target=ModelTarget(model_id='m', api_url='https://example.test/v1', credential_ref='k'),
+        benchmarks=['gsm8k'], work_dir=str(tmp_path),
+    )
+    job_id = 'eval_terminal_progress'
+    now = datetime.now(timezone.utc)
+    manager._jobs[job_id] = EvaluationJob(
+        job_id=job_id, status='running_model', created_at=now, updated_at=now,
+        benchmarks=[BenchmarkJobState(benchmark_id='gsm8k', status='running')],
+    )
+    manager._requests[job_id] = request
+    manager._event_stores[job_id] = JobEventStore(job_id, str(tmp_path))
+
+    manager._apply_progress_event(job_id, {
+        'event': 'benchmark_completed', 'benchmark_id': 'gsm8k',
+        'current': 2, 'total': 2, 'percent': 100.0,
+    })
+
+    state = manager.status(job_id, refresh=False).benchmarks[0]
+    assert state.status == 'completed'
+    assert state.current == 2
+    assert state.total == 2
+    assert state.percent == 100.0
+
+
+def test_structured_review_progress_sets_running_judge_stage(tmp_path):
+    manager = EvaluationJobManager(max_workers=1)
+    request = EvaluationRequest(
+        target=ModelTarget(model_id='m', api_url='https://example.test/v1', credential_ref='k'),
+        benchmarks=['mt_bench'],
+        judge={
+            'model_id': 'judge', 'api_url': 'https://judge.test/v1',
+            'credential_ref': 'judge-key',
+        },
+        work_dir=str(tmp_path),
+    )
+    job_id = 'eval_judge_stage'
+    now = datetime.now(timezone.utc)
+    manager._jobs[job_id] = EvaluationJob(
+        job_id=job_id, status='running_model', created_at=now, updated_at=now,
+        benchmarks=[BenchmarkJobState(benchmark_id='mt_bench', status='running')],
+    )
+    manager._requests[job_id] = request
+    manager._cancel_events[job_id] = threading.Event()
+    manager._event_stores[job_id] = JobEventStore(job_id, str(tmp_path))
+
+    manager._apply_progress_event(job_id, {
+        'event': 'benchmark_progress', 'benchmark_id': 'mt_bench',
+        'current': 1, 'total': 1, 'percent': 100.0,
+        'stage': {'name': 'Reviewing', 'status': 'running'},
+    })
+
+    job = manager.status(job_id, refresh=False)
+    assert job.status == 'running_judge'
+    assert job.progress.stage == 'running_judge'
+
+
+def test_log_fallback_keeps_judge_stage_on_old_progress_format(tmp_path):
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+    (logs / 'eval_log.log').write_text(
+        'Start loading benchmark dataset: mt_bench\n'
+        'Loading model for prediction...\n'
+        'Creating model target with eval_type=openai_api\n'
+        'Model loaded successfully.\n'
+        'Creating model judge with eval_type=openai_api\n',
+        encoding='utf-8',
+    )
+
+    stage, benchmark = EvaluationJobManager._log_progress_fallback(
+        tmp_path, 'loading_dataset', judge_enabled=True,
+    )
+
+    assert stage == 'running_judge'
+    assert benchmark == 'mt_bench'

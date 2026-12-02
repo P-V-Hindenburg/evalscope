@@ -15,6 +15,7 @@ from evalscope.agent_api import (
 from evalscope.agent_api.adapter import (
     _classify_error,
     _has_all_expected_results,
+    _log_stage_snapshot,
     _merge_result_snapshots,
     _planned_sample_total,
     _stop_process,
@@ -136,6 +137,53 @@ def test_logical_run_continues_after_one_benchmark_fails(monkeypatch, tmp_path):
     assert by_id['gsm8k'].processed_samples == 0
     assert by_id['hellaswag'].status == 'completed'
     assert result.errors[0].benchmarks == ['gsm8k']
+
+
+def test_logical_run_rejects_report_without_valid_metrics(monkeypatch, tmp_path):
+    request = EvaluationRequest(
+        target=_target('text'),
+        benchmarks=['gsm8k'],
+        limit_per_subset=1,
+        work_dir=str(tmp_path),
+    )
+    config = SimpleNamespace(
+        datasets=['gsm8k'],
+        work_dir=str(tmp_path / 'gsm8k'),
+        limit=1,
+        dataset_args={},
+    )
+    monkeypatch.setattr('evalscope.agent_api.adapter.build_benchmark_task_configs', lambda *_: [config])
+    monkeypatch.setattr(
+        'evalscope.agent_api.adapter._run_config_isolated',
+        lambda *_args, **_kwargs: ([BenchmarkResult(
+            benchmark_id='gsm8k', model_id='test-model', status='failed',
+            requested_samples=1, processed_samples=1, succeeded_samples=1,
+            incomplete=True, error_codes=['NO_VALID_METRICS'],
+        )], False),
+    )
+
+    result = run_evaluation(request, lambda _: 'secret')
+
+    assert result.status == 'failed'
+    assert result.sample_summary.processed == 1
+    assert result.sample_summary.scored == 0
+    assert result.errors[0].code == 'NO_VALID_METRICS'
+
+
+def test_log_stage_snapshot_detects_judge_after_prediction_model(tmp_path):
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+    (logs / 'eval_log.log').write_text(
+        'Loading model for prediction...\n'
+        'Creating model target with eval_type=openai_api\n'
+        'Model loaded successfully.\n'
+        'Creating model judge with eval_type=openai_api\n',
+        encoding='utf-8',
+    )
+
+    snapshot = _log_stage_snapshot(str(tmp_path), judge_enabled=True)
+
+    assert snapshot == {'stage': {'name': 'Reviewing', 'status': 'running'}}
 
 
 def test_limit_name_is_explicitly_per_subset():

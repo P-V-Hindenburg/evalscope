@@ -44,3 +44,17 @@ def test_cancelled_processed_samples_are_not_reported_as_skipped():
     assert summary.processed == 6
     assert summary.successful == 3
     assert summary.skipped == 7
+
+
+def test_processed_samples_without_metrics_are_not_counted_as_scored():
+    summary = sample_summary([
+        BenchmarkResult(
+            benchmark_id='mt_bench', model_id='m', status='failed',
+            requested_samples=1, processed_samples=1, succeeded_samples=1,
+            incomplete=True, error_codes=['NO_VALID_METRICS'],
+        )
+    ])
+
+    assert summary.processed == 1
+    assert summary.successful == 1
+    assert summary.scored == 0

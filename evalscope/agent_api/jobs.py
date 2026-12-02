@@ -559,6 +559,13 @@ class EvaluationJobManager:
             current = int(event.get('current') or 0)
             total = event.get('total')
             percent = float(event.get('percent') or 0.0)
+            if event.get('stage'):
+                request = self._requests[job_id]
+                if isinstance(request, EvaluationRequest):
+                    job = self.status(job_id, refresh=False)
+                    stage, _ = self._progress_stage(event, request, job.status)
+                    if stage != job.status:
+                        self._set_stage(job_id, stage)
             self._update_benchmark(
                 job_id,
                 benchmark_id,
@@ -579,7 +586,16 @@ class EvaluationJobManager:
             )
         elif event_name == 'benchmark_completed':
             benchmark_id = event['benchmark_id']
-            self._update_benchmark(job_id, benchmark_id, status='completed', result_available=True)
+            current = event.get('current')
+            total = event.get('total')
+            changes = {'status': 'completed', 'result_available': True}
+            if current is not None:
+                changes['current'] = int(current)
+            if total is not None:
+                changes['total'] = int(total)
+            if event.get('percent') is not None:
+                changes['percent'] = float(event['percent'])
+            self._update_benchmark(job_id, benchmark_id, **changes)
             self._emit(
                 job_id,
                 'benchmark.completed',
@@ -589,13 +605,18 @@ class EvaluationJobManager:
         elif event_name == 'benchmark_failed':
             benchmark_id = event['benchmark_id']
             error = event.get('error') or {}
-            self._update_benchmark(
-                job_id,
-                benchmark_id,
-                status='failed',
-                result_available=True,
-                message=error.get('message'),
-            )
+            changes = {
+                'status': 'failed',
+                'result_available': True,
+                'message': error.get('message'),
+            }
+            if event.get('current') is not None:
+                changes['current'] = int(event['current'])
+            if event.get('total') is not None:
+                changes['total'] = int(event['total'])
+            if event.get('percent') is not None:
+                changes['percent'] = float(event['percent'])
+            self._update_benchmark(job_id, benchmark_id, **changes)
             self._emit(
                 job_id,
                 'benchmark.failed',
@@ -661,7 +682,7 @@ class EvaluationJobManager:
         return stage, stage_data.get('label')
 
     @staticmethod
-    def _log_progress_fallback(root: Path, fallback: JobStatus):
+    def _log_progress_fallback(root: Path, fallback: JobStatus, judge_enabled: bool = False):
         """Infer the current stage from the newest event on older EvalScope versions."""
 
         logs = sorted(root.glob('**/eval_log.log'), key=lambda path: path.stat().st_mtime, reverse=True)
@@ -681,17 +702,31 @@ class EvaluationJobManager:
                 current_benchmark = match.group(1).lower()
                 break
 
+        last_aggregate = max(
+            (
+                index
+                for index, line in enumerate(lines)
+                if 'predictions complete, aggregating scores' in line or 'Aggregating scores for subset:' in line
+            ),
+            default=-1,
+        )
+        model_creations = [index for index, line in enumerate(lines) if 'Creating model ' in line]
+        if judge_enabled and len(model_creations) >= 2 and model_creations[-1] > last_aggregate:
+            return 'running_judge', current_benchmark
+
         # Read backwards so an old "Generating report" line cannot override a
         # newer benchmark's loading or prediction event.
         for line in reversed(lines):
-            if 'Start loading benchmark dataset:' in line:
-                return 'loading_dataset', current_benchmark
             if re.search(r'Evaluating\[[^\]]+\]', line):
+                return 'running_model', current_benchmark
+            if 'Loading model for prediction' in line or 'Model loaded successfully' in line:
                 return 'running_model', current_benchmark
             if 'predictions complete, aggregating scores' in line or 'Aggregating scores for subset:' in line:
                 return 'scoring', current_benchmark
             if 'Generating report' in line:
                 return 'generating_report', current_benchmark
+            if 'Start loading benchmark dataset:' in line:
+                return 'loading_dataset', current_benchmark
         return fallback, current_benchmark
 
     @staticmethod
@@ -748,7 +783,7 @@ class EvaluationJobManager:
         if latest.get('stage'):
             stage, current_benchmark = self._progress_stage(latest, request, job.status)
         else:
-            stage, current_benchmark = self._log_progress_fallback(root, job.status)
+            stage, current_benchmark = self._log_progress_fallback(root, job.status, judge_enabled=request.judge is not None)
             # Older EvalScope releases only persist the loading event while
             # prediction is in progress. Once the global processed count moves
             # beyond finalized reports, the current benchmark is generating.

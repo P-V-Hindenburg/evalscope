@@ -13,6 +13,7 @@ class BenchmarkCompatibility(BaseModel):
     default_dataset_hub: Optional[Literal['modelscope', 'huggingface']] = None
     requires_judge: Optional[bool] = None
     requires_sandbox: Optional[bool] = None
+    required_modules: Dict[str, str] = Field(default_factory=dict)
     verified: bool = False
     notes: List[str] = Field(default_factory=list)
 
@@ -22,7 +23,11 @@ _VERIFIED_DEFAULT = BenchmarkCompatibility(verified=True)
 BENCHMARK_COMPATIBILITY: Dict[str, BenchmarkCompatibility] = {
     'gsm8k': _VERIFIED_DEFAULT,
     'hellaswag': _VERIFIED_DEFAULT,
-    'ifeval': BenchmarkCompatibility(verified=True, notes=['Requires the IFEval optional dependencies.']),
+    'ifeval': BenchmarkCompatibility(
+        verified=True,
+        required_modules={'langdetect': 'pip install langdetect'},
+        notes=['Requires the IFEval optional dependencies.'],
+    ),
     'pope': _VERIFIED_DEFAULT,
     'mm_bench': _VERIFIED_DEFAULT,
     'docvqa': BenchmarkCompatibility(

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from .adapter import CredentialResolver, resolve_credentials, validate_evaluation
 from .cache import dataset_cache_available
+from .compatibility import get_compatibility
 from .contracts import EvaluationError, EvaluationRequest, PreflightCheck, PreflightResult
 
 
@@ -56,6 +57,24 @@ def preflight_evaluation(
             )
         )
         checks.append(PreflightCheck(name='credentials', ok=False, detail=str(exc)))
+
+    for benchmark in plan.benchmarks:
+        compatibility = get_compatibility(benchmark.benchmark_id)
+        for module, install_hint in compatibility.required_modules.items():
+            available = importlib.util.find_spec(module) is not None
+            check_name = f'benchmark_dependency:{benchmark.benchmark_id}:{module}'
+            detail = f'{module} available' if available else f'{module} missing; {install_hint}'
+            checks.append(PreflightCheck(name=check_name, ok=available, detail=detail))
+            if not available:
+                errors.append(
+                    EvaluationError(
+                        code='BENCHMARK_DEPENDENCY_MISSING',
+                        stage='preflight',
+                        category='dependency',
+                        message=detail,
+                        benchmarks=[benchmark.benchmark_id],
+                    )
+                )
 
     if plan.sandbox_enabled:
         available = importlib.util.find_spec('ms_enclave') is not None

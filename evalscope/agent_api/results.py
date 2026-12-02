@@ -39,16 +39,22 @@ def normalize_report(benchmark_id: str, report: Report) -> BenchmarkResult:
     """Normalize one EvalScope report without discarding its native artifact."""
 
     execution = report.execution_summary
+    metrics = [_metric_result(report, metric) for metric in report.metrics]
+    has_valid_score = any(metric.num > 0 for metric in metrics)
+    processed = (execution.succeeded + execution.errored) if execution else report.num
+    no_valid_metrics = processed > 0 and not has_valid_score
     return BenchmarkResult(
         benchmark_id=benchmark_id,
         model_id=report.model_name,
-        metrics=[_metric_result(report, metric) for metric in report.metrics],
+        status='failed' if no_valid_metrics else 'completed',
+        metrics=metrics,
         requested_samples=execution.requested if execution else None,
-        processed_samples=(execution.succeeded + execution.errored) if execution else report.num,
+        processed_samples=processed,
         succeeded_samples=execution.succeeded if execution else report.num,
         errored_samples=execution.errored if execution else None,
-        incomplete=execution.incomplete if execution else False,
+        incomplete=(execution.incomplete if execution else False) or no_valid_metrics,
         judge_summary=report.judge_summary.model_dump(mode='json') if report.judge_summary else None,
+        error_codes=['NO_VALID_METRICS'] if no_valid_metrics else [],
     )
 
 
@@ -122,8 +128,6 @@ def sample_summary(
         primary = next((metric.num for metric in item.metrics if metric.is_primary), None)
         if primary is not None:
             scored += primary
-        elif item.succeeded_samples is not None:
-            scored += item.succeeded_samples
         else:
             scored += max((metric.num for metric in item.metrics), default=0)
     skipped = max((planned or 0) - processed, 0)

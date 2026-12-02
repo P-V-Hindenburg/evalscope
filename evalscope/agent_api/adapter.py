@@ -429,11 +429,50 @@ def _progress_snapshot(work_dir: str) -> Optional[dict]:
             data = json.load(stream)
     except (OSError, ValueError):
         return None
-    return {
+    snapshot = {
         'current': int(data.get('processed_count') or 0),
         'total': int(data.get('total_count') or 0) or None,
         'percent': float(data.get('percent') or 0.0),
     }
+    if data.get('stage'):
+        snapshot['stage'] = data['stage']
+    return snapshot
+
+
+def _log_stage_snapshot(work_dir: str, judge_enabled: bool) -> Optional[dict]:
+    """Read only the newest runtime facts when native progress lacks stages."""
+
+    candidates = []
+    for root, _, files in os.walk(work_dir):
+        if 'eval_log.log' in files:
+            path = os.path.join(root, 'eval_log.log')
+            try:
+                candidates.append((os.path.getmtime(path), path))
+            except OSError:
+                continue
+    if not candidates:
+        return None
+    _, path = max(candidates)
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as stream:
+            lines = stream.readlines()[-300:]
+    except OSError:
+        return None
+
+    last_aggregate = max(
+        (index for index, line in enumerate(lines) if 'aggregating scores' in line or 'Aggregating scores' in line),
+        default=-1,
+    )
+    model_creations = [index for index, line in enumerate(lines) if 'Creating model ' in line]
+    if judge_enabled and len(model_creations) >= 2 and model_creations[-1] > last_aggregate:
+        return {'stage': {'name': 'Reviewing', 'status': 'running'}}
+    if last_aggregate >= 0:
+        return {'stage': {'name': 'Scoring', 'status': 'running'}}
+    if any('Loading model for prediction' in line or re.search(r'Evaluating\[[^\]]+\]', line) for line in lines):
+        return {'stage': {'name': 'Predicting', 'status': 'running'}}
+    if any('Start loading benchmark dataset:' in line for line in lines):
+        return {'stage': {'name': 'Loading dataset', 'status': 'running'}}
+    return None
 
 
 def _run_config_isolated(
@@ -462,10 +501,13 @@ def _run_config_isolated(
             _stop_process(process, cleanup_timeout)
             raise EvaluationCancelledError('evaluation cancelled by caller')
         try:
-            payload = output.get(timeout=min(1.0, max(0.01, deadline - time.time())))
+            payload = output.get(timeout=min(0.25, max(0.01, deadline - time.time())))
             break
         except queue.Empty:
             snapshot = _progress_snapshot(config.work_dir)
+            stage_snapshot = _log_stage_snapshot(config.work_dir, judge_enabled=bool(config.judge))
+            if stage_snapshot:
+                snapshot = {**(snapshot or {}), **stage_snapshot}
             if snapshot is not None and snapshot != last_progress:
                 last_progress = snapshot
                 if progress_callback:
@@ -609,9 +651,35 @@ def run_evaluation(
             )
             for item in group:
                 item.artifact_root = config.work_dir
+                if item.status == 'failed' and 'NO_VALID_METRICS' in item.error_codes:
+                    errors.append(
+                        EvaluationError(
+                            code='NO_VALID_METRICS',
+                            stage='result',
+                            category='invalid_result',
+                            message='evaluation finished without any valid scored metric',
+                            benchmarks=[item.benchmark_id],
+                        )
+                    )
             result_groups.append(group)
             if progress_callback:
-                progress_callback({'event': 'benchmark_completed', 'benchmark_id': benchmark_id})
+                item = next((value for value in group if value.benchmark_id == benchmark_id), None)
+                current = item.processed_samples if item is not None else None
+                total = item.requested_samples if item is not None else None
+                terminal_event = 'benchmark_failed' if item is not None and item.status == 'failed' else 'benchmark_completed'
+                payload = {
+                    'event': terminal_event,
+                    'benchmark_id': benchmark_id,
+                    'current': current,
+                    'total': total,
+                    'percent': round(current * 100 / total, 2) if current is not None and total else 0.0,
+                }
+                if terminal_event == 'benchmark_failed':
+                    payload['error'] = {
+                        'code': 'NO_VALID_METRICS',
+                        'message': 'evaluation finished without any valid scored metric',
+                    }
+                progress_callback(payload)
             if cleanup_timed_out:
                 errors.append(
                     EvaluationError(
@@ -708,11 +776,14 @@ def run_evaluation(
     substantive_errors = [error for error in errors if error.stage != 'cleanup']
     incomplete = any(item.incomplete or (item.errored_samples or 0) > 0 for item in benchmarks)
     cancelled = [item for item in benchmarks if item.status == 'cancelled']
+    failed_benchmarks = [item for item in benchmarks if item.status == 'failed']
     completed = [item for item in benchmarks if item.status in {'completed', 'partial_success'}]
     if globally_cancelled:
         status = 'cancelled'
     elif cancelled:
         status = 'partial_success' if completed else 'cancelled'
+    elif failed_benchmarks:
+        status = 'partial_success' if completed else 'failed'
     elif substantive_errors and completed:
         status = 'partial_success'
     elif substantive_errors:
