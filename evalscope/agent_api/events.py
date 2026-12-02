@@ -15,7 +15,6 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-
 EventLevel = Literal['debug', 'info', 'warning', 'error']
 
 
@@ -110,9 +109,7 @@ class JobEventStore:
         earliest = events[0].sequence
         latest = events[-1].sequence
         if after_cursor < earliest - 1:
-            raise EventCursorExpiredError(
-                f'cursor {after_cursor} predates the earliest retained event {earliest}'
-            )
+            raise EventCursorExpiredError(f'cursor {after_cursor} predates the earliest retained event {earliest}')
         if after_cursor > latest:
             raise EventCursorAheadError(f'cursor {after_cursor} is ahead of latest event {latest}')
 

@@ -12,10 +12,15 @@ from pydantic import ValidationError
 from evalscope.version import __version__
 
 from ..adapter import EvaluationValidationError, resolve_credentials, validate_evaluation
+from ..backends import (
+    AgentEvaluationValidationError,
+    build_performance_arguments,
+    validate_agent_evaluation,
+)
 from ..catalog import BenchmarkNotFoundError, get_benchmark, list_benchmarks
 from ..contracts import BenchmarkInfo, EvaluationRequest, EvaluationResult, PreflightResult
-from ..jobs import EvaluationJobManager
 from ..events import EventCursorAheadError, EventCursorExpiredError
+from ..jobs import EvaluationJobManager, TaskConfig, TaskResult, TaskType
 from ..preflight import preflight_evaluation
 from .auth import build_auth_dependency
 from .credentials import (
@@ -27,13 +32,18 @@ from .schemas import (
     ApiError,
     ApiErrorResponse,
     CancellationResponse,
+    CapabilityJobRequest,
     EvaluationStatusResponse,
     EventPageResponse,
     HealthResponse,
     HttpEvaluationRequest,
-    PendingResultResponse,
+    JobCancellationResponse,
+    JobRequest,
     PartialCancellationRequest,
+    PendingJobResultResponse,
+    PendingResultResponse,
     SubmitEvaluationResponse,
+    SubmitJobResponse,
 )
 from .settings import ServiceSettings
 
@@ -83,6 +93,46 @@ def _to_domain_request(payload: HttpEvaluationRequest, settings: ServiceSettings
         raise exc  # pragma: no cover
 
 
+def _to_domain_job_request(payload: JobRequest, settings: ServiceSettings) -> tuple[TaskType, TaskConfig]:
+    """Convert a safe HTTP job request to its backend contract."""
+
+    _validate_endpoint_host(payload.config.target.api_url, settings)
+    if isinstance(payload, CapabilityJobRequest) and payload.config.judge:
+        _validate_endpoint_host(payload.config.judge.api_url, settings)
+    try:
+        return payload.task_type, payload.config.to_domain()
+    except ValidationError as exc:
+        _raise_http_error(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            'REQUEST_VALIDATION_FAILED',
+            'job request validation failed',
+        )
+        raise exc  # pragma: no cover
+
+
+def _validate_job_config(task_type: TaskType, config: TaskConfig, resolver) -> None:
+    """Validate a unified job before it consumes a worker slot."""
+
+    try:
+        if task_type == 'capability':
+            if not isinstance(config, EvaluationRequest):
+                raise TypeError('capability tasks require EvaluationRequest')
+            validate_evaluation(config)
+            resolve_credentials(config, resolver)
+            return
+        if task_type == 'agent':
+            validate_agent_evaluation(config)
+            resolver(config.target.credential_ref)
+            return
+        build_performance_arguments(config, resolver)
+    except CredentialReferenceError as exc:
+        _raise_http_error(status.HTTP_400_BAD_REQUEST, 'CREDENTIAL_REFERENCE_UNKNOWN', str(exc))
+    except CredentialUnavailableError as exc:
+        _raise_http_error(status.HTTP_503_SERVICE_UNAVAILABLE, 'CREDENTIAL_UNAVAILABLE', str(exc))
+    except (EvaluationValidationError, AgentEvaluationValidationError, TypeError, ValueError) as exc:
+        _raise_http_error(status.HTTP_400_BAD_REQUEST, 'INVALID_JOB_REQUEST', str(exc))
+
+
 def create_app(
     *,
     settings: Optional[ServiceSettings] = None,
@@ -97,9 +147,9 @@ def create_app(
     authenticate = build_auth_dependency(resolved_settings)
 
     application = FastAPI(
-        title='EvalScope Agent Evaluation API',
+        title='EvalScope Agent API',
         version='0.1.0',
-        description='Asynchronous LLM/VLM evaluation service for upper-level agents.',
+        description='Asynchronous capability, Agent, and performance tasks for upper-level agents.',
     )
     router = APIRouter(prefix='/v1', dependencies=[Depends(authenticate)])
 
@@ -167,6 +217,93 @@ def create_app(
             _raise_http_error(status.HTTP_400_BAD_REQUEST, 'INVALID_EVALUATION_REQUEST', str(exc))
         job_id = manager.submit(request, resolver)
         return SubmitEvaluationResponse(job_id=job_id)
+
+    @router.post(
+        '/jobs',
+        response_model=SubmitJobResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def submit_job(payload: JobRequest) -> SubmitJobResponse:
+        task_type, config = _to_domain_job_request(payload, resolved_settings)
+        _validate_job_config(task_type, config, resolver)
+        job_id = manager.submit_task(task_type, config, resolver)
+        return SubmitJobResponse(job_id=job_id, task_type=task_type)
+
+    @router.get('/jobs/{job_id}', response_model=EvaluationStatusResponse)
+    async def job_status(job_id: str) -> EvaluationStatusResponse:
+        try:
+            job = manager.status(job_id)
+        except KeyError:
+            _raise_http_error(status.HTTP_404_NOT_FOUND, 'JOB_NOT_FOUND', f'unknown job_id: {job_id}')
+        return EvaluationStatusResponse.from_job(job)
+
+    @router.get(
+        '/jobs/{job_id}/result',
+        response_model=TaskResult | PendingJobResultResponse,
+    )
+    async def job_result(job_id: str):
+        try:
+            job = manager.status(job_id)
+        except KeyError:
+            _raise_http_error(status.HTTP_404_NOT_FOUND, 'JOB_NOT_FOUND', f'unknown job_id: {job_id}')
+        if job.result is not None:
+            return job.result
+        if job.status in {'failed', 'cancelled'}:
+            _raise_http_error(
+                status.HTTP_409_CONFLICT,
+                'JOB_TERMINATED_WITHOUT_RESULT',
+                job.message or f'{job.task_type} job {job.status}',
+            )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=PendingJobResultResponse(
+                job_id=job_id,
+                task_type=job.task_type,
+                status=job.status,
+            ).model_dump(mode='json'),
+        )
+
+    @router.get('/jobs/{job_id}/events', response_model=EventPageResponse)
+    async def job_events(
+        job_id: str,
+        after_cursor: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> EventPageResponse:
+        try:
+            page = manager.events(job_id, after_cursor=after_cursor, limit=limit)
+            return EventPageResponse.model_validate(page.model_dump())
+        except KeyError:
+            _raise_http_error(status.HTTP_404_NOT_FOUND, 'JOB_NOT_FOUND', f'unknown job_id: {job_id}')
+        except EventCursorExpiredError as exc:
+            _raise_http_error(status.HTTP_410_GONE, 'EVENT_CURSOR_EXPIRED', str(exc))
+        except EventCursorAheadError as exc:
+            _raise_http_error(status.HTTP_409_CONFLICT, 'EVENT_CURSOR_AHEAD', str(exc))
+
+    @router.delete(
+        '/jobs/{job_id}',
+        response_model=JobCancellationResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def cancel_job(job_id: str) -> JobCancellationResponse:
+        try:
+            job = manager.status(job_id, refresh=False)
+            accepted = manager.cancel(job_id)
+        except KeyError:
+            _raise_http_error(status.HTTP_404_NOT_FOUND, 'JOB_NOT_FOUND', f'unknown job_id: {job_id}')
+        if not accepted:
+            if job.status in {'completed', 'partial_success', 'failed', 'cancelled'}:
+                _raise_http_error(
+                    status.HTTP_409_CONFLICT,
+                    'JOB_ALREADY_TERMINAL',
+                    f'job {job_id} is already complete',
+                )
+            _raise_http_error(
+                status.HTTP_409_CONFLICT,
+                'JOB_CANCELLATION_NOT_AVAILABLE',
+                f'running {job.task_type} jobs cannot be interrupted yet',
+            )
+        updated = manager.status(job_id, refresh=False)
+        return JobCancellationResponse(job_id=job_id, accepted=True, status=updated.status)
 
     @router.get('/evaluations/{job_id}', response_model=EvaluationStatusResponse)
     async def evaluation_status(job_id: str) -> EvaluationStatusResponse:

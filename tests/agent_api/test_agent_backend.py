@@ -112,3 +112,46 @@ def test_run_agent_evaluation_returns_structured_secret_free_result(monkeypatch,
     assert payload['provenance']['benchmarks'] == ['general_fc']
     assert 'resolved-api-secret' not in encoded
     assert 'should-never-leak' not in encoded
+
+
+def test_run_agent_evaluation_continues_after_benchmark_failure(monkeypatch, tmp_path) -> None:
+    calls = []
+    events = []
+
+    def fake_run_task(task_config):
+        benchmark_id = task_config.datasets[0]
+        calls.append(benchmark_id)
+        if benchmark_id == 'general_fc':
+            raise RuntimeError('first benchmark failed with resolved-api-secret')
+        return {'score': 0.8}
+
+    monkeypatch.setattr('evalscope.agent_api.backends.agent_evaluation.run_task', fake_run_task)
+    monkeypatch.setattr(
+        'evalscope.agent_api.backends.agent_evaluation.validate_agent_evaluation',
+        lambda config: {benchmark_id: {} for benchmark_id in config.benchmarks},
+    )
+    config = AgentEvaluationConfig(
+        target=_target(),
+        benchmarks=['general_fc', 'tau2_bench'],
+        limit_per_subset=1,
+        work_dir=str(tmp_path),
+    )
+
+    result = run_agent_evaluation(
+        config,
+        lambda _: 'resolved-api-secret',
+        progress_callback=events.append,
+    )
+
+    assert calls == ['general_fc', 'tau2_bench']
+    assert result.status == 'partial_success'
+    assert result.summary == {'tau2_bench': {'score': 0.8}}
+    assert result.errors['general_fc'].error_type == 'RuntimeError'
+    assert 'resolved-api-secret' not in result.errors['general_fc'].message
+    assert [(event['event'], event.get('benchmark_id')) for event in events] == [
+        ('plan', None),
+        ('benchmark_started', 'general_fc'),
+        ('benchmark_failed', 'general_fc'),
+        ('benchmark_started', 'tau2_bench'),
+        ('benchmark_completed', 'tau2_bench'),
+    ]

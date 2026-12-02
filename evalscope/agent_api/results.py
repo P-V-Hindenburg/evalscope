@@ -97,12 +97,18 @@ def recover_results(work_dir: str, minimum_mtime: Optional[float] = None) -> Lis
     return recovered
 
 
-def sample_summary(benchmarks: Iterable[BenchmarkResult], error_counts: Optional[Dict[str, int]] = None) -> SampleSummary:
+def sample_summary(
+    benchmarks: Iterable[BenchmarkResult], error_counts: Optional[Dict[str, int]] = None
+) -> SampleSummary:
     """Aggregate report coverage without pretending unknown counts are zero."""
 
     items = list(benchmarks)
     requested = [item.requested_samples for item in items]
-    planned = sum(value for value in requested if value is not None) if any(value is not None for value in requested) else None
+    planned = (
+        sum(value for value in requested if value is not None)
+        if any(value is not None for value in requested)
+        else None
+    )
     successful = sum(item.succeeded_samples or 0 for item in items)
     failed = sum(item.errored_samples or 0 for item in items)
     processed = sum(
@@ -126,6 +132,11 @@ def sample_summary(benchmarks: Iterable[BenchmarkResult], error_counts: Optional
     if failed > classified:
         counts['sample_error'] = failed - classified
     return SampleSummary(
-        planned=planned, processed=processed, successful=successful, failed=failed,
-        skipped=skipped, scored=scored, error_counts=counts,
+        planned=planned,
+        processed=processed,
+        successful=successful,
+        failed=failed,
+        skipped=skipped,
+        scored=scored,
+        error_counts=counts,
     )

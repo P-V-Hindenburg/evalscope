@@ -2,8 +2,8 @@ from datetime import datetime, timezone
 
 from fastapi.testclient import TestClient
 
-from evalscope.agent_api.jobs import EvaluationJob, JobProgress
 from evalscope.agent_api.events import EventPage, RunEvent
+from evalscope.agent_api.jobs import EvaluationJob, JobProgress
 from evalscope.agent_api.service.app import create_app
 from evalscope.agent_api.service.credentials import CredentialReferenceError
 from evalscope.agent_api.service.settings import ServiceSettings

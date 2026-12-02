@@ -1,6 +1,7 @@
 """Typed contracts for Agent evaluation and performance backends."""
 
 from .agent import (
+    AgentBenchmarkError,
     AgentBenchmarkOptions,
     AgentEvaluationArtifacts,
     AgentEvaluationConfig,
@@ -16,6 +17,7 @@ from .performance import (
 )
 
 __all__ = [
+    'AgentBenchmarkError',
     'AgentBenchmarkOptions',
     'AgentEvaluationArtifacts',
     'AgentEvaluationConfig',

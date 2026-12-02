@@ -9,18 +9,6 @@ from .adapter import (
     validate_evaluation,
 )
 from .catalog import BenchmarkNotFoundError, get_benchmark, list_benchmarks
-from .jobs import (
-    BenchmarkJobState,
-    EvaluationJob,
-    EvaluationJobManager,
-    cancel_evaluation,
-    get_evaluation_events,
-    get_evaluation_result,
-    get_evaluation_status,
-    submit_evaluation,
-)
-from .events import EventPage, RunEvent
-from .preflight import preflight_evaluation
 from .contracts import (
     BenchmarkInfo,
     BenchmarkOptions,
@@ -37,6 +25,18 @@ from .contracts import (
     RuntimeOptions,
     SampleSummary,
 )
+from .events import EventPage, RunEvent
+from .jobs import (
+    BenchmarkJobState,
+    EvaluationJob,
+    EvaluationJobManager,
+    cancel_evaluation,
+    get_evaluation_events,
+    get_evaluation_result,
+    get_evaluation_status,
+    submit_evaluation,
+)
+from .preflight import preflight_evaluation
 
 __all__ = [
     'BenchmarkInfo',

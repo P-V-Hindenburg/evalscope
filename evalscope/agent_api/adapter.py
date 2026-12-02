@@ -1,7 +1,7 @@
 """Thin Python adapter from agent contracts to EvalScope TaskConfig and run_task."""
 
-import multiprocessing as mp
 import json
+import multiprocessing as mp
 import os
 import queue
 import re
@@ -165,10 +165,7 @@ def build_task_configs(
         grouped[(dataset_hub, _effective_limit(plan, benchmark_id))].append(benchmark_id)
 
     multiple_groups = len(grouped) > 1
-    groups_per_hub = {
-        hub: sum(1 for grouped_hub, _ in grouped if grouped_hub == hub)
-        for hub, _ in grouped
-    }
+    groups_per_hub = {hub: sum(1 for grouped_hub, _ in grouped if grouped_hub == hub) for hub, _ in grouped}
     configs = []
     ordered_groups = sorted(grouped.items(), key=lambda item: (item[0][0], repr(item[0][1])))
     for (dataset_hub, limit), benchmarks in ordered_groups:
@@ -232,11 +229,7 @@ def build_benchmark_task_configs(
     """
 
     grouped = build_task_configs(plan, credentials, run_root)
-    source_by_benchmark = {
-        benchmark_id: config
-        for config in grouped
-        for benchmark_id in config.datasets
-    }
+    source_by_benchmark = {benchmark_id: config for config in grouped for benchmark_id in config.datasets}
     configs = []
     info_by_id = {item.benchmark_id: item for item in plan.benchmarks}
     for benchmark_id in plan.request.benchmarks:
@@ -245,16 +238,18 @@ def build_benchmark_task_configs(
         dataset_args = {}
         if benchmark_id in source.dataset_args:
             dataset_args[benchmark_id] = dict(source.dataset_args[benchmark_id])
-        configs.append(source.model_copy(deep=True, update={
-            'datasets': [benchmark_id],
-            'dataset_args': dataset_args,
-            'work_dir': os.path.join(run_root, benchmark_dir),
-            'no_timestamp': True,
-            'sandbox': (
-                SandboxTaskConfig(enabled=True)
-                if info_by_id[benchmark_id].requires_sandbox else None
-            ),
-        }))
+        configs.append(
+            source.model_copy(
+                deep=True,
+                update={
+                    'datasets': [benchmark_id],
+                    'dataset_args': dataset_args,
+                    'work_dir': os.path.join(run_root, benchmark_dir),
+                    'no_timestamp': True,
+                    'sandbox': (SandboxTaskConfig(enabled=True) if info_by_id[benchmark_id].requires_sandbox else None),
+                },
+            )
+        )
     return configs
 
 
@@ -517,9 +512,7 @@ def _run_config_isolated(
     if timed_out and not _has_all_expected_results(results, list(config.datasets)):
         raise TimeoutError(f'evaluation exceeded {task_timeout} seconds')
     if payload is None and not _has_all_expected_results(results, list(config.datasets)):
-        raise RuntimeError(
-            f'evaluation worker exited without all expected results (exit code {process.exitcode})'
-        )
+        raise RuntimeError(f'evaluation worker exited without all expected results (exit code {process.exitcode})')
     return results, cleanup_timed_out
 
 
@@ -542,11 +535,13 @@ def run_evaluation(
     run_root = request.work_dir or os.path.join('outputs', 'agent-api', resolved_run_id)
     configs = build_benchmark_task_configs(plan, credentials, run_root)
     if progress_callback:
-        progress_callback({
-            'event': 'plan',
-            'total_groups': len(configs),
-            'planned_samples': _planned_sample_total(plan, configs),
-        })
+        progress_callback(
+            {
+                'event': 'plan',
+                'total_groups': len(configs),
+                'planned_samples': _planned_sample_total(plan, configs),
+            }
+        )
 
     result_groups = []
     artifacts: List[ArtifactRefs] = []
@@ -556,35 +551,40 @@ def run_evaluation(
         benchmark_id = config.datasets[0]
         if cancel_event is not None and cancel_event.is_set():
             globally_cancelled = True
-        benchmark_cancel = (
-            benchmark_cancel_events.get(benchmark_id)
-            if benchmark_cancel_events is not None else None
-        )
+        benchmark_cancel = benchmark_cancel_events.get(benchmark_id) if benchmark_cancel_events is not None else None
         if globally_cancelled or (benchmark_cancel is not None and benchmark_cancel.is_set()):
             planned = _planned_sample_total(plan, [config])
-            result_groups.append([BenchmarkResult(
-                benchmark_id=benchmark_id,
-                model_id=request.target.model_id,
-                status='cancelled',
-                requested_samples=planned,
-                processed_samples=0,
-                incomplete=True,
-                artifact_root=config.work_dir,
-                error_codes=['CANCELLED'],
-            )])
+            result_groups.append(
+                [
+                    BenchmarkResult(
+                        benchmark_id=benchmark_id,
+                        model_id=request.target.model_id,
+                        status='cancelled',
+                        requested_samples=planned,
+                        processed_samples=0,
+                        incomplete=True,
+                        artifact_root=config.work_dir,
+                        error_codes=['CANCELLED'],
+                    )
+                ]
+            )
             if progress_callback:
-                progress_callback({
-                    'event': 'benchmark_cancelled',
-                    'benchmark_id': benchmark_id,
-                    'reason': 'job cancellation' if globally_cancelled else 'benchmark cancellation',
-                })
+                progress_callback(
+                    {
+                        'event': 'benchmark_cancelled',
+                        'benchmark_id': benchmark_id,
+                        'reason': 'job cancellation' if globally_cancelled else 'benchmark cancellation',
+                    }
+                )
             continue
         if progress_callback:
-            progress_callback({
-                'event': 'group_started',
-                'group_index': group_index,
-                'benchmarks': list(config.datasets),
-            })
+            progress_callback(
+                {
+                    'event': 'group_started',
+                    'group_index': group_index,
+                    'benchmarks': list(config.datasets),
+                }
+            )
             progress_callback({'event': 'benchmark_started', 'benchmark_id': benchmark_id})
         artifacts.append(artifact_refs(config.work_dir))
         try:
@@ -596,12 +596,16 @@ def run_evaluation(
                 cleanup_timeout=request.runtime.cleanup_timeout_seconds,
                 cancel_event=_CombinedCancelEvent(cancel_event, benchmark_cancel),
                 progress_callback=(
-                    lambda snapshot, name=benchmark_id: progress_callback({
-                        'event': 'benchmark_progress',
-                        'benchmark_id': name,
-                        **snapshot,
-                    })
-                ) if progress_callback else None,
+                    lambda snapshot, name=benchmark_id: progress_callback(
+                        {
+                            'event': 'benchmark_progress',
+                            'benchmark_id': name,
+                            **snapshot,
+                        }
+                    )
+                )
+                if progress_callback
+                else None,
             )
             for item in group:
                 item.artifact_root = config.work_dir
@@ -631,22 +635,28 @@ def run_evaluation(
                 result_groups.append(recovered)
             else:
                 snapshot = _progress_snapshot(config.work_dir) or {}
-                result_groups.append([BenchmarkResult(
-                    benchmark_id=benchmark_id,
-                    model_id=request.target.model_id,
-                    status='cancelled',
-                    requested_samples=snapshot.get('total'),
-                    processed_samples=snapshot.get('current'),
-                    incomplete=True,
-                    artifact_root=config.work_dir,
-                    error_codes=['CANCELLED'],
-                )])
+                result_groups.append(
+                    [
+                        BenchmarkResult(
+                            benchmark_id=benchmark_id,
+                            model_id=request.target.model_id,
+                            status='cancelled',
+                            requested_samples=snapshot.get('total'),
+                            processed_samples=snapshot.get('current'),
+                            incomplete=True,
+                            artifact_root=config.work_dir,
+                            error_codes=['CANCELLED'],
+                        )
+                    ]
+                )
             if progress_callback:
-                progress_callback({
-                    'event': 'benchmark_cancelled',
-                    'benchmark_id': benchmark_id,
-                    'reason': 'job cancellation' if globally_cancelled else 'benchmark cancellation',
-                })
+                progress_callback(
+                    {
+                        'event': 'benchmark_cancelled',
+                        'benchmark_id': benchmark_id,
+                        'reason': 'job cancellation' if globally_cancelled else 'benchmark cancellation',
+                    }
+                )
         except Exception as exc:
             error = _classify_error(exc, list(config.datasets))
             error.message = _redact(error.message, credentials)
@@ -664,27 +674,35 @@ def run_evaluation(
                 planned = snapshot.get('total')
                 if planned is None:
                     planned = _planned_sample_total(plan, [config])
-                result_groups.append([BenchmarkResult(
-                    benchmark_id=benchmark_id,
-                    model_id=request.target.model_id,
-                    status='failed',
-                    requested_samples=planned,
-                    processed_samples=snapshot.get('current', 0),
-                    incomplete=True,
-                    artifact_root=config.work_dir,
-                    error_codes=[error.code],
-                )])
+                result_groups.append(
+                    [
+                        BenchmarkResult(
+                            benchmark_id=benchmark_id,
+                            model_id=request.target.model_id,
+                            status='failed',
+                            requested_samples=planned,
+                            processed_samples=snapshot.get('current', 0),
+                            incomplete=True,
+                            artifact_root=config.work_dir,
+                            error_codes=[error.code],
+                        )
+                    ]
+                )
             if progress_callback:
-                progress_callback({
-                    'event': 'benchmark_failed',
-                    'benchmark_id': benchmark_id,
-                    'error': error.model_dump(mode='json'),
-                })
+                progress_callback(
+                    {
+                        'event': 'benchmark_failed',
+                        'benchmark_id': benchmark_id,
+                        'error': error.model_dump(mode='json'),
+                    }
+                )
         if progress_callback:
-            progress_callback({
-                'event': 'group_completed',
-                'completed_groups': group_index,
-            })
+            progress_callback(
+                {
+                    'event': 'group_completed',
+                    'completed_groups': group_index,
+                }
+            )
 
     benchmarks = merge_results(result_groups)
     substantive_errors = [error for error in errors if error.stage != 'cleanup']
