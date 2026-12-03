@@ -20,6 +20,16 @@
 如果依赖缺失，/health 会把 performance 列入 unavailable_backends，提交 Performance
 任务时返回 503 PERFORMANCE_DEPENDENCY_UNAVAILABLE，不会把必然失败的任务加入队列。
 
+Capability Benchmark 可能有各自的可选依赖，部署后应先调用预检接口。以 IFEval 为例：
+
+    uv pip install --python <VENV_PATH>/bin/python -r evalscope/benchmarks/ifeval/requirements.txt
+
+IFEval 还会使用 NLTK 数据。确认 `punkt_tab` 已安装，并确保数据目录不能由组用户或其他用户写入，
+否则新版 NLTK 会拒绝加载可能被篡改的数据：
+
+    chmod -R go-w <NLTK_DATA_DIR>
+    <VENV_PATH>/bin/python -m nltk.downloader -d <NLTK_DATA_DIR> punkt_tab
+
 ## 2. 环境文件
 
 在 `<CONFIG_DIR>/evalscope.env` 中配置：

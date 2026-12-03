@@ -112,6 +112,55 @@ job.queued -> job.stage_changed -> performance.started
 没有逐请求回调，因此运行中显示计划总数但 `current=0`；终态会根据真实结果更新为 `3/3`。以上数据
 只验证压测链路和字段语义，不代表正式性能结论。
 
+## 2026-12-03 正式服务集成验收
+
+本轮直接通过正式 systemd 服务和统一 `POST /v1/jobs` 入口验证，服务运行版本仍为 `77824b6`。
+
+公共接口检查结果：
+
+- `/health`、`/docs`、`/openapi.json` 均可访问；
+- 无令牌和错误令牌访问受保护接口均返回 401，正确令牌返回 200；
+- 非白名单模型地址返回 `ENDPOINT_NOT_ALLOWED`；
+- 未知凭据返回 `CREDENTIAL_REFERENCE_UNKNOWN`；
+- 未知 Benchmark 由预检返回结构化 `PREFLIGHT_VALIDATION_FAILED`；
+- 事件以 5 条分页读取，共 8 页，序号唯一且递增；从最终游标重复读取返回空列表且游标不前进。
+
+Capability 中等规模组合任务：
+
+```text
+job_id: job_76e6ea90e83842f7897c23dae67afd7e
+Benchmark: gsm8k + hellaswag + ifeval
+每项样本数: 10
+任务终态: completed
+计划/处理/成功/失败/评分样本: 30/30/30/0/30
+Benchmark 状态: 三项均 completed
+错误列表: 空
+事件数: 40，最后事件为 job.completed
+```
+
+执行过程中三个 Benchmark 按请求顺序分别保持 `queued -> running -> completed`，整体进度稳定从
+`0/30` 增长至 `30/30`。另用统一默认值 5 和 HellaSwag 单项覆盖值 8 验证配置优先级，最终 GSM8K
+处理 5 条、HellaSwag 处理 8 条，总计 `13/13`，说明默认数量和单项覆盖互不干扰。
+
+统一入口冒烟任务：
+
+```text
+Agent: general_fc/default 1 条，completed，整体进度 1/1，errors 为空
+Performance: openqa 3 请求，并发 1，completed，成功/失败请求 3/0，整体进度 3/3
+```
+
+两项任务同时提交后均能正常执行和收尾，说明共享任务管理器的两个工作槽可以服务不同任务类型。
+
+本轮首先由预检发现统一环境缺少 IFEval 的 `langdetect`，安装 `langdetect==1.0.9` 后依赖检查通过。
+随后发现 NLTK 数据目录具有组写权限，NLTK 3.10.4 出于安全原因拒绝加载已有 `punkt_tab`，造成首次
+IFEval 10 条中 1 条未评分。移除该目录的组和其他用户写权限后复跑，IFEval 恢复为处理、成功和评分
+均为 `10/10`。环境变更已记录在仓库外的集成环境变更记录中。
+
+仍有一个非阻塞问题需要后续处理：EvalScope 原生运行结束时记录
+`Failed to generate report table: No objects to concatenate`，并生成空的 HTML 汇总页。统一 API 返回的
+内存指标、样本计数、状态和事件均正确，但部分 `predictions`、`reviews`、JSON `reports` 产物目录并未
+实际生成。上层当前可以使用 API 结果；如果后续要依赖这些原生产物路径，需要单独修复或调整产物引用。
+
 ## 结论与已知限制
 
 本轮确认三类任务均可通过同一 FastAPI 完成提交、状态轮询、结果获取和增量事件查询，且正式部署版本
