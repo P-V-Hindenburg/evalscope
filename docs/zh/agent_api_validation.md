@@ -156,10 +156,28 @@ Performance: openqa 3 请求，并发 1，completed，成功/失败请求 3/0，
 IFEval 10 条中 1 条未评分。移除该目录的组和其他用户写权限后复跑，IFEval 恢复为处理、成功和评分
 均为 `10/10`。环境变更已记录在仓库外的集成环境变更记录中。
 
-仍有一个非阻塞问题需要后续处理：EvalScope 原生运行结束时记录
-`Failed to generate report table: No objects to concatenate`，并生成空的 HTML 汇总页。统一 API 返回的
-内存指标、样本计数、状态和事件均正确，但部分 `predictions`、`reviews`、JSON `reports` 产物目录并未
-实际生成。上层当前可以使用 API 结果；如果后续要依赖这些原生产物路径，需要单独修复或调整产物引用。
+原生产物问题已完成定位：当 `model_id` 是绝对模型路径时，EvalScope 会把它直接用于拼接产物目录，
+导致路径跳出任务 `work_dir`，因此 API 返回的任务内产物引用与实际位置不一致。适配层现在保留原始
+`model_id` 用于模型请求和统一结果，同时只为原生缓存目录生成安全的相对标识。绝对路径模型的真实
+GSM8K 1 条回归已确认 prediction、review、JSON report 和 HTML 均落在对应任务目录中。
+
+## Qwen3-VL 与 POPE 真实验证
+
+启动本地 `Qwen3-VL-8B-Instruct` OpenAI 兼容服务后，先发送一条包含 base64 图片的直接请求，服务
+返回 HTTP 200 并正确识别纯红测试图。随后通过正式 FastAPI 运行 POPE `popular` 子集 5 条：
+
+```text
+job_id: job_860e6fd312714446872f56cd9fc6d64e
+任务终态: completed
+Benchmark 状态: completed
+计划/处理/成功/失败/评分样本: 5/5/5/0/5
+accuracy/precision/recall/f1: 0.8/1.0/0.6667/0.8
+事件数: 13，最后事件为 job.completed
+```
+
+模型服务收到 5 次正式图片推理请求，均返回 HTTP 200。任务目录中已确认存在配置、日志、进度、
+prediction JSONL、review JSONL、JSON report 和 HTML report，说明 VLM 图片输入、状态、结果、事件与
+原生产物链路均正常。5 条样本仅用于接口验收，不能作为模型能力结论。
 
 ## 结论与已知限制
 

@@ -148,6 +148,18 @@ def _effective_dataset_args(plan: ResolvedEvaluationPlan, benchmark_id: str) -> 
     return args
 
 
+def _artifact_model_id(model_id: str) -> str:
+    """Return a stable relative identifier for native artifact directories.
+
+    EvalScope uses model_id as a path component.  Flatten separators and
+    traversal segments so an endpoint model name can never escape work_dir.
+    """
+
+    parts = [part for part in model_id.replace('\\', '/').split('/') if part not in {'', '.', '..'}]
+    safe = '--'.join(parts)
+    return re.sub(r'[^a-zA-Z0-9_.-]+', '-', safe).strip('-') or 'model'
+
+
 def build_task_configs(
     plan: ResolvedEvaluationPlan,
     credentials: ResolvedCredentials,
@@ -192,7 +204,7 @@ def build_task_configs(
         configs.append(
             TaskConfig(
                 model=plan.request.target.model_id,
-                model_id=plan.request.target.model_id,
+                model_id=_artifact_model_id(plan.request.target.model_id),
                 api_url=plan.request.target.api_url,
                 api_key=credentials.target_api_key,
                 eval_type=plan.request.target.eval_type,
@@ -650,6 +662,7 @@ def run_evaluation(
                 else None,
             )
             for item in group:
+                item.model_id = request.target.model_id
                 item.artifact_root = config.work_dir
                 if item.status == 'failed' and 'NO_VALID_METRICS' in item.error_codes:
                     errors.append(
@@ -698,6 +711,7 @@ def run_evaluation(
             recovered = recover_results(config.work_dir)
             if recovered:
                 for item in recovered:
+                    item.model_id = request.target.model_id
                     item.status = 'cancelled'
                     item.incomplete = True
                     item.error_codes.append('CANCELLED')
@@ -734,6 +748,7 @@ def run_evaluation(
             recovered = recover_results(config.work_dir)
             if recovered:
                 for item in recovered:
+                    item.model_id = request.target.model_id
                     item.status = 'partial_success'
                     item.incomplete = True
                     item.error_codes.append(error.code)

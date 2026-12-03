@@ -13,6 +13,7 @@ from evalscope.agent_api import (
     validate_evaluation,
 )
 from evalscope.agent_api.adapter import (
+    _artifact_model_id,
     _classify_error,
     _has_all_expected_results,
     _log_stage_snapshot,
@@ -32,6 +33,32 @@ def _target(modality='multimodal'):
         credential_ref='target-key',
         modality=modality,
     )
+
+
+def test_artifact_model_id_cannot_escape_work_dir():
+    assert _artifact_model_id("/home/evalagent/models/Qwen2.5") == "home--evalagent--models--Qwen2.5"
+    assert _artifact_model_id("../../outside") == "outside"
+    assert _artifact_model_id("Qwen/Qwen3-VL") == "Qwen--Qwen3-VL"
+
+
+
+def test_absolute_endpoint_model_keeps_request_name_but_uses_safe_artifact_id():
+    request = EvaluationRequest(
+        target=ModelTarget(
+            model_id="/home/evalagent/models/Qwen2.5",
+            api_url="https://example.test/v1",
+            credential_ref="target-key",
+            modality="text",
+        ),
+        benchmarks=["gsm8k"],
+    )
+    plan = validate_evaluation(request)
+    credentials = resolve_credentials(request, lambda _: "secret")
+
+    config = build_task_configs(plan, credentials, "/tmp/agent-api-test")[0]
+
+    assert config.model == "/home/evalagent/models/Qwen2.5"
+    assert config.model_id == "home--evalagent--models--Qwen2.5"
 
 
 def test_validation_requires_judge_for_judge_benchmark():
