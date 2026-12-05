@@ -41,13 +41,20 @@ EVALSCOPE_CREDENTIAL_MAP='{"primary-model":"MODEL_API_KEY"}'
 MODEL_API_KEY=<模型服务密钥>
 EVALSCOPE_SERVICE_REVISION=<部署的Git提交短哈希>
 EVALSCOPE_DEPLOYMENT_ENVIRONMENT=<环境名称，例如production或staging>
+EVALSCOPE_JOB_DB_PATH=<STATE_DIR>/jobs.sqlite3
 ```
 
 建议仅允许服务用户读取：
 
 ```bash
 chmod 600 <CONFIG_DIR>/evalscope.env
+mkdir -p <STATE_DIR>
+chmod 700 <STATE_DIR>
 ```
+
+`EVALSCOPE_JOB_DB_PATH` 启用 SQLite 任务记录。服务会在返回 HTTP 202 前保存任务 ID、规范化请求、
+状态、分 Benchmark 状态、结果索引和取消意图。数据库中只保存 `credential_ref`，不保存解析后的密钥。
+如果不配置该变量，服务继续使用原来的纯内存模式。
 
 ## 3. 手动启动
 
@@ -63,8 +70,9 @@ set +a
   --workers 1
 ```
 
-任务状态目前保存在进程内存中，因此必须使用一个 Uvicorn worker。对外暴露服务时，应在 Uvicorn 前配置
-TLS 终止、访问控制和反向代理，不要直接把开发监听端口暴露到公网。
+启用 SQLite 后，服务重启仍可使用原 `job_id` 查询已经保存的状态、事件和结果；第一阶段不会自动恢复
+重启时尚未完成的执行。调度器仍由单个进程持有，因此必须使用一个 Uvicorn worker。对外暴露服务时，
+应在 Uvicorn 前配置 TLS 终止、访问控制和反向代理，不要直接把开发监听端口暴露到公网。
 
 ## 4. systemd 示例
 

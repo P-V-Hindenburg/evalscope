@@ -172,7 +172,7 @@ def create_app(
 
     resolved_settings = settings or ServiceSettings.from_environment()
     resolver = credential_resolver or EnvironmentCredentialResolver.from_environment()
-    manager = job_manager or EvaluationJobManager()
+    manager = job_manager or EvaluationJobManager(store_path=resolved_settings.job_db_path)
     authenticate = build_auth_dependency(resolved_settings)
     started_at = datetime.now(timezone.utc)
     revision = resolved_settings.service_revision or _detect_revision()

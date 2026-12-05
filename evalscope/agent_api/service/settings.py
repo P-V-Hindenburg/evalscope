@@ -13,6 +13,7 @@ class ServiceSettings:
     allowed_endpoint_hosts: FrozenSet[str]
     service_revision: Optional[str] = None
     deployment_environment: Optional[str] = None
+    job_db_path: Optional[str] = None
 
     @classmethod
     def from_environment(cls) -> 'ServiceSettings':
@@ -28,4 +29,5 @@ class ServiceSettings:
             allowed_endpoint_hosts=frozenset(hosts),
             service_revision=os.getenv('EVALSCOPE_SERVICE_REVISION') or None,
             deployment_environment=os.getenv('EVALSCOPE_DEPLOYMENT_ENVIRONMENT') or None,
+            job_db_path=os.getenv('EVALSCOPE_JOB_DB_PATH') or None,
         )

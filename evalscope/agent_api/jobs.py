@@ -16,6 +16,7 @@ from .backends import run_agent_evaluation, run_performance_test
 from .contracts import EvaluationRequest, EvaluationResult
 from .events import EventPage, JobEventStore
 from .schemas import AgentEvaluationConfig, AgentEvaluationResult, PerformanceTestConfig, PerformanceTestResult
+from .store import JobStore
 
 TaskType = Literal['capability', 'agent', 'performance']
 TaskConfig = EvaluationRequest | AgentEvaluationConfig | PerformanceTestConfig
@@ -82,15 +83,70 @@ TaskJob = EvaluationJob
 class EvaluationJobManager:
     """Thread-safe registry; EvalScope execution stays in cancellable child processes."""
 
-    def __init__(self, max_workers: int = 2):
+    def __init__(
+        self,
+        max_workers: int = 2,
+        *,
+        store_path: Optional[str] = None,
+        job_store: Optional[JobStore] = None,
+    ):
+        if store_path and job_store:
+            raise ValueError('store_path and job_store are mutually exclusive')
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='evalscope-agent')
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._jobs: Dict[str, EvaluationJob] = {}
         self._futures: Dict[str, Future] = {}
         self._cancel_events: Dict[str, threading.Event] = {}
         self._benchmark_cancel_events: Dict[str, Dict[str, threading.Event]] = {}
         self._requests: Dict[str, TaskConfig] = {}
         self._event_stores: Dict[str, JobEventStore] = {}
+        self._store = job_store or (JobStore(store_path) if store_path else None)
+        self._restore_jobs()
+
+    @staticmethod
+    def _config_from_record(task_type: TaskType, payload: dict) -> TaskConfig:
+        config_types = {
+            'capability': EvaluationRequest,
+            'agent': AgentEvaluationConfig,
+            'performance': PerformanceTestConfig,
+        }
+        return config_types[task_type].model_validate(payload)
+
+    def _restore_jobs(self) -> None:
+        """Rebuild query state without automatically resuming execution."""
+
+        if self._store is None:
+            return
+        for record in self._store.load_jobs():
+            job = EvaluationJob.model_validate(record['job'])
+            config = self._config_from_record(job.task_type, record['request'])
+            cancel_event = threading.Event()
+            if record['cancel_requested']:
+                cancel_event.set()
+            benchmark_events = {}
+            if job.task_type == 'capability':
+                cancelled_units = set(record['cancelled_units'])
+                benchmark_events = {state.benchmark_id: threading.Event() for state in job.benchmarks}
+                for benchmark_id in cancelled_units:
+                    if benchmark_id in benchmark_events:
+                        benchmark_events[benchmark_id].set()
+            self._jobs[job.job_id] = job
+            self._requests[job.job_id] = config
+            self._cancel_events[job.job_id] = cancel_event
+            self._benchmark_cancel_events[job.job_id] = benchmark_events
+            self._event_stores[job.job_id] = JobEventStore(job.job_id, record['run_root'])
+
+    @staticmethod
+    def _job_payload(job: EvaluationJob) -> dict:
+        return job.model_dump(mode='json')
+
+    @staticmethod
+    def _request_payload(config: TaskConfig) -> dict:
+        return config.model_dump(mode='json')
+
+    def _persist_job_locked(self, job_id: str) -> None:
+        if self._store is not None:
+            self._store.save_job(self._job_payload(self._jobs[job_id]))
 
     def submit(self, request: EvaluationRequest, resolver: CredentialResolver) -> str:
         """Submit a capability evaluation through the legacy-compatible API."""
@@ -124,22 +180,29 @@ class EvaluationJobManager:
         config = self._isolate_task_output(job_id, task_type, config)
         now = datetime.now(timezone.utc)
         benchmark_ids = list(config.benchmarks) if task_type in {'capability', 'agent'} else []
-        with self._lock:
-            benchmark_states = [BenchmarkJobState(benchmark_id=name) for name in benchmark_ids]
-            self._jobs[job_id] = EvaluationJob(
-                job_id=job_id,
-                task_type=task_type,
-                status='queued',
-                created_at=now,
-                updated_at=now,
-                benchmarks=benchmark_states,
+        benchmark_states = [BenchmarkJobState(benchmark_id=name) for name in benchmark_ids]
+        job = EvaluationJob(
+            job_id=job_id,
+            task_type=task_type,
+            status='queued',
+            created_at=now,
+            updated_at=now,
+            benchmarks=benchmark_states,
+        )
+        run_root = self._run_root(job_id, task_type, config)
+        if self._store is not None:
+            self._store.create_job(
+                job=self._job_payload(job),
+                request=self._request_payload(config),
+                run_root=run_root,
             )
+        with self._lock:
+            self._jobs[job_id] = job
             self._cancel_events[job_id] = threading.Event()
             self._benchmark_cancel_events[job_id] = (
                 {name: threading.Event() for name in benchmark_ids} if task_type == 'capability' else {}
             )
             self._requests[job_id] = config
-            run_root = self._run_root(job_id, task_type, config)
             self._event_stores[job_id] = JobEventStore(job_id, run_root)
         noun = 'evaluation' if task_type == 'capability' else f'{task_type} task'
         self._emit(job_id, 'job.queued', f'{noun} queued', data={'task_type': task_type})
@@ -467,6 +530,7 @@ class EvaluationJobManager:
         with self._lock:
             current = self._jobs[job_id]
             self._jobs[job_id] = current.model_copy(update={**changes, 'updated_at': datetime.now(timezone.utc)})
+            self._persist_job_locked(job_id)
 
     def _update_progress(self, job_id: str, **changes) -> None:
         """Atomically merge progress events without losing concurrent polling updates."""
@@ -480,6 +544,7 @@ class EvaluationJobManager:
                     'updated_at': datetime.now(timezone.utc),
                 }
             )
+            self._persist_job_locked(job_id)
 
     def _emit(self, job_id: str, event_type: str, message: str, **kwargs) -> None:
         self._event_stores[job_id].append(event_type, message, **kwargs)
@@ -503,6 +568,7 @@ class EvaluationJobManager:
                     'updated_at': datetime.now(timezone.utc),
                 }
             )
+            self._persist_job_locked(job_id)
 
     def _sync_benchmark_results(self, job_id: str, result: EvaluationResult) -> None:
         for item in result.benchmarks:
@@ -829,15 +895,26 @@ class EvaluationJobManager:
     def cancel(self, job_id: str, benchmarks: Optional[List[str]] = None) -> bool:
         if job_id not in self._cancel_events:
             raise KeyError(f'unknown job_id: {job_id}')
-        future = self._futures[job_id]
-        if future.done():
+        future = self._futures.get(job_id)
+        if future is not None and future.done():
             return False
         job = self.status(job_id, refresh=False)
+        if job.status in {'completed', 'partial_success', 'failed', 'cancelled'}:
+            return False
         if job.task_type != 'capability':
             if benchmarks:
                 raise ValueError('benchmark-level cancellation is only supported for capability tasks')
+            if future is None:
+                if self._store is not None:
+                    self._store.set_cancel_requested(job_id)
+                self._cancel_events[job_id].set()
+                self._update(job_id, status='cancellation_requested', message='cancellation requested')
+                return True
             if not future.cancel():
                 return False
+            if self._store is not None:
+                self._store.set_cancel_requested(job_id)
+            self._cancel_events[job_id].set()
             self._set_simple_benchmarks(job_id, 'cancelled', message='cancelled before execution')
             self._set_simple_terminal(job_id, 'cancelled', message='cancelled before execution')
             return True
@@ -851,6 +928,8 @@ class EvaluationJobManager:
             for benchmark_id in requested:
                 if state_by_id[benchmark_id].status in {'completed', 'partial_success', 'failed', 'cancelled'}:
                     continue
+                if self._store is not None:
+                    self._store.set_unit_cancel_requested(job_id, benchmark_id)
                 self._benchmark_cancel_events[job_id][benchmark_id].set()
                 self._update_benchmark(job_id, benchmark_id, status='cancellation_requested')
                 self._emit(
@@ -863,6 +942,8 @@ class EvaluationJobManager:
                 accepted = True
             return accepted
 
+        if self._store is not None:
+            self._store.set_cancel_requested(job_id)
         self._cancel_events[job_id].set()
         self._emit(job_id, 'job.cancellation_requested', 'evaluation cancellation requested', level='warning')
         self._update(job_id, status='cancellation_requested', message='cancellation requested')
