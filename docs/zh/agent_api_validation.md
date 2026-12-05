@@ -28,7 +28,7 @@ git diff --check
 python -m pytest tests/agent_api -v --tb=short
 ```
 
-检查结果：Ruff 静态检查和格式检查通过，`git diff --check` 通过，Agent API 自动化测试共 **112 项通过**。
+检查结果：Ruff 静态检查和格式检查通过，`git diff --check` 通过，Agent API 自动化测试共 **116 项通过**。
 测试覆盖请求校验、统一任务生命周期、Capability/Agent/Performance 后端、状态与进度、结果、事件、
 失败隔离和兼容接口。
 
@@ -43,7 +43,9 @@ python -m pytest tests/agent_api -v --tb=short
 - 未配置 `EVALSCOPE_JOB_DB_PATH` 时继续采用原内存行为；
 - 第一阶段不会自动续跑重启时未完成的任务。
 
-新增持久化专项测试 5 项，并与全部 Agent API 回归测试、Ruff 和差异检查一起执行。
+第二阶段在同一持久化事务中保存 `(调用方, Idempotency-Key, 请求哈希, job_id)`，专项验证覆盖相同请求
+重放、不同请求冲突、16 个并发重试只启动一次、服务重建后按键查询，以及非法键校验。新增持久化与
+幂等专项测试 9 项，并与全部 Agent API 回归测试、Ruff 和差异检查一起执行。
 
 ## Capability 真实小规模任务
 

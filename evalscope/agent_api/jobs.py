@@ -1,5 +1,6 @@
 """In-process asynchronous facade for LangChain/LangGraph tool calls."""
 
+import hashlib
 import json
 import re
 import threading
@@ -16,7 +17,7 @@ from .backends import run_agent_evaluation, run_performance_test
 from .contracts import EvaluationRequest, EvaluationResult
 from .events import EventPage, JobEventStore
 from .schemas import AgentEvaluationConfig, AgentEvaluationResult, PerformanceTestConfig, PerformanceTestResult
-from .store import JobStore
+from .store import IdempotencyConflictError, JobStore
 
 TaskType = Literal['capability', 'agent', 'performance']
 TaskConfig = EvaluationRequest | AgentEvaluationConfig | PerformanceTestConfig
@@ -151,12 +152,71 @@ class EvaluationJobManager:
     def submit(self, request: EvaluationRequest, resolver: CredentialResolver) -> str:
         """Submit a capability evaluation through the legacy-compatible API."""
 
-        return self._submit_task('capability', request, resolver, job_id_prefix='eval')
+        return self._submit_task('capability', request, resolver, job_id_prefix='eval')[0]
 
     def submit_task(self, task_type: TaskType, config: TaskConfig, resolver: CredentialResolver) -> str:
         """Submit any supported task type to the shared in-process lifecycle."""
 
-        return self._submit_task(task_type, config, resolver, job_id_prefix='job')
+        return self._submit_task(task_type, config, resolver, job_id_prefix='job')[0]
+
+    def submit_task_idempotent(
+        self,
+        task_type: TaskType,
+        config: TaskConfig,
+        resolver: CredentialResolver,
+        *,
+        idempotency_key: str,
+        caller_id: str = 'service-token',
+    ) -> tuple[str, bool]:
+        """Create one durable task per caller/key and return whether it was replayed."""
+
+        if self._store is None:
+            raise RuntimeError('durable job storage is required for idempotent submission')
+        return self._submit_task(
+            task_type,
+            config,
+            resolver,
+            job_id_prefix='job',
+            idempotency_key=idempotency_key,
+            caller_id=caller_id,
+        )
+
+    def find_by_idempotency_key(
+        self,
+        idempotency_key: str,
+        *,
+        caller_id: str = 'service-token',
+    ) -> Optional[str]:
+        if self._store is None:
+            raise RuntimeError('durable job storage is required for idempotency lookup')
+        return self._store.lookup_idempotency_key(caller_id, idempotency_key)
+
+    def resolve_task_idempotency(
+        self,
+        task_type: TaskType,
+        config: TaskConfig,
+        *,
+        idempotency_key: str,
+        caller_id: str = 'service-token',
+    ) -> Optional[str]:
+        """Resolve a retry before re-running dependency and credential checks."""
+
+        if self._store is None:
+            raise RuntimeError('durable job storage is required for idempotent submission')
+        return self._store.resolve_idempotency_key(
+            caller_id,
+            idempotency_key,
+            self._request_hash(task_type, config),
+        )
+
+    @staticmethod
+    def _request_hash(task_type: TaskType, config: TaskConfig) -> str:
+        payload = {
+            'task_type': task_type,
+            'config': config.model_dump(mode='json'),
+        }
+        canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
 
     def _submit_task(
         self,
@@ -165,7 +225,9 @@ class EvaluationJobManager:
         resolver: CredentialResolver,
         *,
         job_id_prefix: str,
-    ) -> str:
+        idempotency_key: Optional[str] = None,
+        caller_id: str = 'service-token',
+    ) -> tuple[str, bool]:
         expected_types = {
             'capability': EvaluationRequest,
             'agent': AgentEvaluationConfig,
@@ -176,6 +238,7 @@ class EvaluationJobManager:
         if not isinstance(config, expected_types[task_type]):
             raise TypeError(f'{task_type} tasks require {expected_types[task_type].__name__}')
 
+        request_hash = self._request_hash(task_type, config) if idempotency_key is not None else None
         job_id = f'{job_id_prefix}_{uuid4().hex}'
         config = self._isolate_task_output(job_id, task_type, config)
         now = datetime.now(timezone.utc)
@@ -190,13 +253,18 @@ class EvaluationJobManager:
             benchmarks=benchmark_states,
         )
         run_root = self._run_root(job_id, task_type, config)
-        if self._store is not None:
-            self._store.create_job(
-                job=self._job_payload(job),
-                request=self._request_payload(config),
-                run_root=run_root,
-            )
         with self._lock:
+            if self._store is not None:
+                persisted_job_id, created = self._store.create_job(
+                    job=self._job_payload(job),
+                    request=self._request_payload(config),
+                    run_root=run_root,
+                    caller_id=caller_id if idempotency_key is not None else None,
+                    idempotency_key=idempotency_key,
+                    request_hash=request_hash,
+                )
+                if not created:
+                    return persisted_job_id, True
             self._jobs[job_id] = job
             self._cancel_events[job_id] = threading.Event()
             self._benchmark_cancel_events[job_id] = (
@@ -216,7 +284,7 @@ class EvaluationJobManager:
         worker = self._run if task_type == 'capability' else self._run_simple_task
         worker_args = (job_id, config, resolver) if task_type == 'capability' else (job_id, task_type, config, resolver)
         self._futures[job_id] = self._executor.submit(worker, *worker_args)
-        return job_id
+        return job_id, False
 
     @staticmethod
     def _isolate_task_output(job_id: str, task_type: TaskType, config: TaskConfig) -> TaskConfig:

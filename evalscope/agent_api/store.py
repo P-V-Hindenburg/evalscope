@@ -13,10 +13,14 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 
+class IdempotencyConflictError(ValueError):
+    """Raised when one key is reused with a different normalized request."""
+
+
 class JobStore:
     """Small transactional store for job, request, and benchmark snapshots."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, path: str):
         self.path = Path(path).expanduser()
@@ -69,6 +73,16 @@ class JobStore:
 
                 CREATE INDEX IF NOT EXISTS idx_jobs_status
                     ON jobs(json_extract(job_json, '$.status'));
+
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    caller_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    job_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (caller_id, idempotency_key),
+                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                );
                 """
             )
             connection.execute(f'PRAGMA user_version = {self.SCHEMA_VERSION}')
@@ -84,13 +98,36 @@ class JobStore:
         job: dict,
         request: dict,
         run_root: str,
-    ) -> None:
+        caller_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        request_hash: Optional[str] = None,
+    ) -> tuple[str, bool]:
         """Persist a new job and all of its benchmark units atomically."""
+
+        idempotency_values = (caller_id, idempotency_key, request_hash)
+        if any(value is not None for value in idempotency_values) and not all(
+            value is not None for value in idempotency_values
+        ):
+            raise ValueError('caller_id, idempotency_key, and request_hash must be provided together')
 
         job_json = json.dumps(job, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         request_json = json.dumps(request, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
         with self._connection() as connection:
             connection.execute('BEGIN IMMEDIATE')
+            if idempotency_key is not None:
+                existing = connection.execute(
+                    """
+                    SELECT job_id, request_hash FROM idempotency_keys
+                    WHERE caller_id = ? AND idempotency_key = ?
+                    """,
+                    (caller_id, idempotency_key),
+                ).fetchone()
+                if existing is not None:
+                    if existing['request_hash'] != request_hash:
+                        raise IdempotencyConflictError(
+                            f'idempotency key {idempotency_key!r} was already used for a different request'
+                        )
+                    return existing['job_id'], False
             connection.execute(
                 """
                 INSERT INTO jobs (
@@ -122,7 +159,17 @@ class JobStore:
                         job['updated_at'],
                     ),
                 )
+            if idempotency_key is not None:
+                connection.execute(
+                    """
+                    INSERT INTO idempotency_keys (
+                        caller_id, idempotency_key, request_hash, job_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (caller_id, idempotency_key, request_hash, job['job_id'], job['created_at']),
+                )
             connection.commit()
+        return job['job_id'], True
 
     def save_job(self, job: dict) -> None:
         """Replace one lifecycle snapshot and its benchmark states atomically."""
@@ -213,3 +260,38 @@ class JobStore:
 
     def get_record(self, job_id: str) -> Optional[dict]:
         return next((record for record in self.load_jobs() if record['job_id'] == job_id), None)
+
+    def lookup_idempotency_key(self, caller_id: str, idempotency_key: str) -> Optional[str]:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT job_id FROM idempotency_keys
+                WHERE caller_id = ? AND idempotency_key = ?
+                """,
+                (caller_id, idempotency_key),
+            ).fetchone()
+        return row['job_id'] if row is not None else None
+
+    def resolve_idempotency_key(
+        self,
+        caller_id: str,
+        idempotency_key: str,
+        request_hash: str,
+    ) -> Optional[str]:
+        """Return a compatible prior job or reject incompatible key reuse."""
+
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT job_id, request_hash FROM idempotency_keys
+                WHERE caller_id = ? AND idempotency_key = ?
+                """,
+                (caller_id, idempotency_key),
+            ).fetchone()
+        if row is None:
+            return None
+        if row['request_hash'] != request_hash:
+            raise IdempotencyConflictError(
+                f'idempotency key {idempotency_key!r} was already used for a different request'
+            )
+        return row['job_id']

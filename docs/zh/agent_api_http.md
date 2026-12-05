@@ -99,6 +99,7 @@ export PYTHON='/path/to/venv/bin/python'
 | 方法与路径 | 作用 |
 |---|---|
 | `POST /v1/jobs` | 提交 capability、agent 或 performance 任务 |
+| `GET /v1/jobs/by-idempotency-key/{key}` | 使用提交幂等键找回原任务 |
 | `GET /v1/jobs/{job_id}` | 查询任务状态和进度 |
 | `GET /v1/jobs/{job_id}/result` | 获取任务结果 |
 | `GET /v1/jobs/{job_id}/events` | 按游标增量查询事件 |
@@ -157,7 +158,36 @@ export JOB_ID=$(printf '%s' "$RESPONSE" |
   "$PYTHON" -c "import json,sys; print(json.load(sys.stdin)['job_id'])")
 ```
 
-### 4.2 公共模型目标字段
+### 4.2 幂等提交与响应丢失恢复
+
+推荐每次逻辑提交生成一个稳定的 `Idempotency-Key`，网络超时或响应丢失后重试时复用同一个值：
+
+```bash
+curl -i -sS -X POST "$API_BASE/v1/jobs" \
+  -H "Authorization: Bearer $EVALSCOPE_SERVICE_TOKEN" \
+  -H "Idempotency-Key: $REQUEST_ID" \
+  -H 'Content-Type: application/json' \
+  -d @request.json
+```
+
+键长度为 1～255，只允许字母、数字、点、下划线、冒号和连字符，且必须以字母或数字开头。当前部署使用
+单一服务令牌，因此键在该服务认证域内全局唯一。
+
+- 相同键与相同规范化请求：返回原 `job_id`，响应头包含 `Idempotent-Replayed: true`；
+- 相同键与不同请求：返回 HTTP 409 `IDEMPOTENCY_KEY_REUSED`；
+- 多个并发重试：SQLite 唯一约束保证只创建并启动一个任务；
+- 服务重启后：仍可复用同一键重试，或通过以下接口找回任务：
+
+```bash
+curl -sS \
+  -H "Authorization: Bearer $EVALSCOPE_SERVICE_TOKEN" \
+  "$API_BASE/v1/jobs/by-idempotency-key/$REQUEST_ID"
+```
+
+幂等键只用于识别“同一次逻辑提交”，不能在修改请求内容后继续复用。未配置持久化数据库时，带
+`Idempotency-Key` 的提交返回 503，避免给出无法跨重启保证的伪幂等语义。
+
+### 4.3 公共模型目标字段
 
 capability 和 agent 使用相同的目标模型字段：
 
@@ -781,7 +811,9 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
 | 400 | `INVALID_JOB_REQUEST` | Benchmark、子集或业务参数无效 |
 | 401 | `AUTHENTICATION_REQUIRED` | 缺少 Bearer Token |
 | 401 | `INVALID_SERVICE_TOKEN` | 服务令牌错误 |
-| 404 | `JOB_NOT_FOUND` | 任务不存在或服务重启后状态已丢失 |
+| 404 | `JOB_NOT_FOUND` | 任务不存在，或部署未启用持久化且进程已经重启 |
+| 404 | `IDEMPOTENCY_KEY_NOT_FOUND` | 幂等键没有对应任务 |
+| 409 | `IDEMPOTENCY_KEY_REUSED` | 同一个幂等键对应了不同请求 |
 | 409 | `JOB_ALREADY_TERMINAL` | 对终态任务执行取消 |
 | 409 | `JOB_CANCELLATION_NOT_AVAILABLE` | 当前运行阶段不支持取消 |
 | 409 | `JOB_TERMINATED_WITHOUT_RESULT` | 任务失败或取消且没有结果 |
@@ -791,6 +823,7 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
 | 503 | `SERVICE_TOKEN_NOT_CONFIGURED` | 服务端未配置服务令牌 |
 | 503 | `ENDPOINT_ALLOWLIST_NOT_CONFIGURED` | 服务端未配置端点白名单 |
 | 503 | `CREDENTIAL_UNAVAILABLE` | 已登记凭据没有对应环境变量值 |
+| 503 | `IDEMPOTENCY_UNAVAILABLE` | 未启用持久化数据库，无法提供可靠幂等语义 |
 
 ## 14. 部署参考
 
@@ -800,8 +833,9 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
 
 ## 15. 当前限制
 
-- 任务注册表保存在 FastAPI 进程内存中，必须使用一个 Uvicorn worker。
-- 服务重启后旧 `job_id` 不能继续查询，但已生成的 EvalScope 输出文件仍保留。
+- 配置 `EVALSCOPE_JOB_DB_PATH` 后，任务状态、结果索引、取消意图和幂等键会持久化；调度器仍在单个
+  FastAPI 进程内，因此必须使用一个 Uvicorn worker。
+- 服务重启后旧 `job_id`、事件和已有结果可以继续查询；第一阶段不会自动续跑重启时未完成的任务。
 - `agent` 和 `performance` 任务开始运行后暂不支持强制中断。
 - `artifacts` 返回服务器本地路径，尚未提供远程文件下载接口。
 - 客户端不能指定服务端数据路径、Tokenizer 路径或输出目录。

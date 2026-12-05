@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
+from fastapi import Path as ApiPath
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -28,6 +29,7 @@ from ..contracts import BenchmarkInfo, EvaluationRequest, EvaluationResult, Pref
 from ..events import EventCursorAheadError, EventCursorExpiredError
 from ..jobs import EvaluationJobManager, TaskConfig, TaskResult, TaskType
 from ..preflight import preflight_evaluation
+from ..store import IdempotencyConflictError
 from .auth import build_auth_dependency
 from .credentials import (
     CredentialReferenceError,
@@ -268,11 +270,77 @@ def create_app(
         response_model=SubmitJobResponse,
         status_code=status.HTTP_202_ACCEPTED,
     )
-    async def submit_job(payload: JobRequest) -> SubmitJobResponse:
+    async def submit_job(
+        payload: JobRequest,
+        response: Response,
+        idempotency_key: Optional[str] = Header(
+            default=None,
+            alias='Idempotency-Key',
+            min_length=1,
+            max_length=255,
+            pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]*$',
+        ),
+    ) -> SubmitJobResponse:
         task_type, config = _to_domain_job_request(payload, resolved_settings)
+        try:
+            existing_job_id = (
+                manager.resolve_task_idempotency(
+                    task_type,
+                    config,
+                    idempotency_key=idempotency_key,
+                )
+                if idempotency_key is not None
+                else None
+            )
+            if existing_job_id is not None:
+                response.headers['Idempotent-Replayed'] = 'true'
+                job = manager.status(existing_job_id, refresh=False)
+                return SubmitJobResponse(job_id=existing_job_id, task_type=job.task_type, status=job.status)
+        except IdempotencyConflictError as exc:
+            _raise_http_error(status.HTTP_409_CONFLICT, 'IDEMPOTENCY_KEY_REUSED', str(exc))
+        except RuntimeError as exc:
+            _raise_http_error(status.HTTP_503_SERVICE_UNAVAILABLE, 'IDEMPOTENCY_UNAVAILABLE', str(exc))
+
         _validate_job_config(task_type, config, resolver)
-        job_id = manager.submit_task(task_type, config, resolver)
-        return SubmitJobResponse(job_id=job_id, task_type=task_type)
+        try:
+            if idempotency_key is not None:
+                job_id, replayed = manager.submit_task_idempotent(
+                    task_type,
+                    config,
+                    resolver,
+                    idempotency_key=idempotency_key,
+                )
+            else:
+                job_id = manager.submit_task(task_type, config, resolver)
+                replayed = False
+        except IdempotencyConflictError as exc:
+            _raise_http_error(status.HTTP_409_CONFLICT, 'IDEMPOTENCY_KEY_REUSED', str(exc))
+        except RuntimeError as exc:
+            _raise_http_error(status.HTTP_503_SERVICE_UNAVAILABLE, 'IDEMPOTENCY_UNAVAILABLE', str(exc))
+        if replayed:
+            response.headers['Idempotent-Replayed'] = 'true'
+        job = manager.status(job_id, refresh=False)
+        return SubmitJobResponse(job_id=job_id, task_type=task_type, status=job.status)
+
+    @router.get('/jobs/by-idempotency-key/{idempotency_key}', response_model=EvaluationStatusResponse)
+    async def job_by_idempotency_key(
+        idempotency_key: str = ApiPath(
+            min_length=1,
+            max_length=255,
+            pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]*$',
+        ),
+    ) -> EvaluationStatusResponse:
+        try:
+            job_id = manager.find_by_idempotency_key(idempotency_key)
+        except RuntimeError as exc:
+            _raise_http_error(status.HTTP_503_SERVICE_UNAVAILABLE, 'IDEMPOTENCY_UNAVAILABLE', str(exc))
+        if job_id is None:
+            _raise_http_error(
+                status.HTTP_404_NOT_FOUND,
+                'IDEMPOTENCY_KEY_NOT_FOUND',
+                f'unknown idempotency key: {idempotency_key}',
+            )
+        return EvaluationStatusResponse.from_job(manager.status(job_id))
 
     @router.get('/jobs/{job_id}', response_model=EvaluationStatusResponse)
     async def job_status(job_id: str) -> EvaluationStatusResponse:
