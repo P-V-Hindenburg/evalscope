@@ -204,3 +204,10 @@ prediction JSONL、review JSONL、JSON report 和 HTML report，说明 VLM 图�
 - Performance 运行中暂不提供逐请求进度，只在终态根据结果回填真实请求数；
 - 运行中的 Agent 和 Performance 第一版暂不支持实际中止，取消语义仍属于已知限制；
 - 正式质量或性能结论必须使用更大样本、稳定负载和重复实验，不能引用本页的冒烟测试数值。
+
+
+## 持久化、幂等与恢复回归
+
+自动化回归覆盖 SQLite schema 升级、私有文件权限、任务和取消意图恢复、幂等并发重试、租约互斥、
+执行 attempt、逐 Benchmark 结果快照、Capability 未完成项筛选与结果合并，以及 Performance 独立
+执行窗口。完整 `tests/agent_api` 回归通过后才允许提交；正式服务切换和生产重启演练不属于本次代码修改。

@@ -1,13 +1,13 @@
 """Durable SQLite snapshots for unified Agent API jobs.
 
-The first persistence layer deliberately stores lifecycle facts only.  It does
-not schedule or resume interrupted execution; later recovery layers can build
-on the same records without changing the HTTP job identity.
+The store keeps lifecycle snapshots, idempotency mappings, per-unit results,
+execution attempts, and leases without persisting resolved secret values.
 """
 
 import json
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator, Optional
@@ -20,7 +20,7 @@ class IdempotencyConflictError(ValueError):
 class JobStore:
     """Small transactional store for job, request, and benchmark snapshots."""
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 4
 
     def __init__(self, path: str):
         self.path = Path(path).expanduser()
@@ -81,6 +81,26 @@ class JobStore:
                     job_id TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (caller_id, idempotency_key),
+                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS job_attempts (
+                    job_id TEXT NOT NULL, attempt INTEGER NOT NULL, owner_id TEXT NOT NULL,
+                    status TEXT NOT NULL, started_at TEXT NOT NULL, heartbeat_at REAL NOT NULL,
+                    ended_at TEXT, reason TEXT, PRIMARY KEY (job_id, attempt),
+                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS job_leases (
+                    job_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
+                    expires_at REAL NOT NULL, updated_at REAL NOT NULL,
+                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS job_unit_results (
+                    job_id TEXT NOT NULL, benchmark_id TEXT NOT NULL,
+                    result_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    PRIMARY KEY (job_id, benchmark_id),
                     FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
                 );
                 """
@@ -254,6 +274,7 @@ class JobStore:
                         'run_root': row['run_root'],
                         'cancel_requested': bool(row['cancel_requested']),
                         'cancelled_units': [item['benchmark_id'] for item in cancelled_units],
+                        'unit_results': self.load_unit_results(row['job_id'], connection=connection),
                     }
                 )
             return records
@@ -295,3 +316,114 @@ class JobStore:
                 f'idempotency key {idempotency_key!r} was already used for a different request'
             )
         return row['job_id']
+
+    def save_unit_result(self, job_id: str, benchmark_id: str, result: dict, updated_at: str) -> None:
+        payload = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO job_unit_results (job_id, benchmark_id, result_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(job_id, benchmark_id) DO UPDATE SET
+                    result_json=excluded.result_json, updated_at=excluded.updated_at""",
+                (job_id, benchmark_id, payload, updated_at),
+            )
+            connection.commit()
+
+    def load_unit_results(self, job_id: str, *, connection=None) -> dict[str, dict]:
+        owns_connection = connection is None
+        if owns_connection:
+            context = self._connection()
+            connection = context.__enter__()
+        try:
+            rows = connection.execute(
+                'SELECT benchmark_id, result_json FROM job_unit_results WHERE job_id = ? ORDER BY benchmark_id',
+                (job_id,),
+            ).fetchall()
+            return {row['benchmark_id']: json.loads(row['result_json']) for row in rows}
+        finally:
+            if owns_connection:
+                context.__exit__(None, None, None)
+
+    def acquire_lease(self, job_id: str, owner_id: str, ttl_seconds: float) -> bool:
+        """Atomically acquire an absent, expired, or already-owned job lease."""
+        now = time.time()
+        with self._connection() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute(
+                'SELECT owner_id, expires_at FROM job_leases WHERE job_id = ?', (job_id,)
+            ).fetchone()
+            if row is not None and row['owner_id'] != owner_id and row['expires_at'] > now:
+                return False
+            connection.execute(
+                """INSERT INTO job_leases (job_id, owner_id, expires_at, updated_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET owner_id=excluded.owner_id, expires_at=excluded.expires_at, updated_at=excluded.updated_at""",
+                (job_id, owner_id, now + ttl_seconds, now),
+            )
+            connection.commit()
+        return True
+
+    def renew_lease(self, job_id: str, owner_id: str, ttl_seconds: float) -> bool:
+        now = time.time()
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """UPDATE job_leases SET expires_at = ?, updated_at = ?
+                WHERE job_id = ? AND owner_id = ? AND expires_at > ?""",
+                (now + ttl_seconds, now, job_id, owner_id, now),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def release_lease(self, job_id: str, owner_id: str) -> None:
+        with self._connection() as connection:
+            connection.execute('DELETE FROM job_leases WHERE job_id = ? AND owner_id = ?', (job_id, owner_id))
+            connection.commit()
+
+    def lease_seconds_remaining(self, job_id: str) -> float:
+        with self._connection() as connection:
+            row = connection.execute('SELECT expires_at FROM job_leases WHERE job_id = ?', (job_id,)).fetchone()
+        return max(0.0, float(row['expires_at']) - time.time()) if row is not None else 0.0
+
+    def start_attempt(self, job_id: str, owner_id: str, started_at: str) -> int:
+        with self._connection() as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute(
+                'SELECT COALESCE(MAX(attempt), 0) AS value FROM job_attempts WHERE job_id = ?', (job_id,)
+            ).fetchone()
+            attempt = int(row['value']) + 1
+            connection.execute(
+                """INSERT INTO job_attempts (job_id, attempt, owner_id, status, started_at, heartbeat_at)
+                VALUES (?, ?, ?, 'running', ?, ?)""",
+                (job_id, attempt, owner_id, started_at, time.time()),
+            )
+            connection.commit()
+        return attempt
+
+    def heartbeat_attempt(self, job_id: str, attempt: int, owner_id: str) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """UPDATE job_attempts SET heartbeat_at = ?
+                WHERE job_id = ? AND attempt = ? AND owner_id = ? AND status = 'running'""",
+                (time.time(), job_id, attempt, owner_id),
+            )
+            connection.commit()
+        return cursor.rowcount == 1
+
+    def finish_attempt(
+        self, job_id: str, attempt: int, owner_id: str, status: str, ended_at: str, reason: Optional[str] = None
+    ) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """UPDATE job_attempts SET status = ?, ended_at = ?, reason = ?, heartbeat_at = ?
+                WHERE job_id = ? AND attempt = ? AND owner_id = ?""",
+                (status, ended_at, reason, time.time(), job_id, attempt, owner_id),
+            )
+            connection.commit()
+
+    def interrupt_running_attempts(self, job_id: str, ended_at: str, reason: str) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                """UPDATE job_attempts SET status = 'interrupted', ended_at = ?, reason = ?
+                WHERE job_id = ? AND status = 'running'""",
+                (ended_at, reason, job_id),
+            )
+            connection.commit()

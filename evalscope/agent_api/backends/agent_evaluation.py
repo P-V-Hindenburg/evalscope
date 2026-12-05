@@ -170,6 +170,7 @@ def run_agent_evaluation(
                         'benchmark_index': index,
                         'total_benchmarks': total,
                         'error': errors[benchmark_id].model_dump(mode='json'),
+                        'result': {'error': errors[benchmark_id].model_dump(mode='json')},
                     }
                 )
             continue
@@ -180,6 +181,7 @@ def run_agent_evaluation(
                     'benchmark_id': benchmark_id,
                     'benchmark_index': index,
                     'total_benchmarks': total,
+                    'result': {'summary': summary[benchmark_id]},
                 }
             )
 

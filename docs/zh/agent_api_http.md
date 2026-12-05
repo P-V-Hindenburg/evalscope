@@ -835,7 +835,7 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
 
 - 配置 `EVALSCOPE_JOB_DB_PATH` 后，任务状态、结果索引、取消意图和幂等键会持久化；调度器仍在单个
   FastAPI 进程内，因此必须使用一个 Uvicorn worker。
-- 服务重启后旧 `job_id`、事件和已有结果可以继续查询；第一阶段不会自动续跑重启时未完成的任务。
+- 服务重启后旧 `job_id`、事件和已有结果可以继续查询；服务通过租约保证单一执行者，并自动恢复未完成任务。Capability 和 Agent 从未完成的 Benchmark 继续，Performance 使用新的 attempt 目录重跑完整窗口，避免跨窗口混算指标。
 - `agent` 和 `performance` 任务开始运行后暂不支持强制中断。
 - `artifacts` 返回服务器本地路径，尚未提供远程文件下载接口。
 - 客户端不能指定服务端数据路径、Tokenizer 路径或输出目录。
@@ -848,3 +848,18 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
 
 真实小规模回归的配置和脱敏结果记录见[统一 Agent API 验证记录](agent_api_validation.md)。验证记录只说明
 接口链路是否贯通，不作为正式模型能力或性能结论。
+
+
+## 17. 重启恢复与执行尝试
+
+启用 `EVALSCOPE_JOB_DB_PATH` 后，每个任务会持久化请求、状态、取消意图、逐 Benchmark 终态结果、
+幂等键和执行尝试。状态响应中的 `attempt` 表示当前执行次数，`recovery_reason` 说明恢复原因。服务重启时：
+
+- `capability` 和 `agent` 保留已完成、失败或取消的 Benchmark，只调度尚未结束的 Benchmark；
+- `performance` 不合并不同压测窗口，新的 attempt 在独立目录中重跑整个窗口；
+- 模型端点暂时不可用时保持 `recovering`，端点恢复后继续，取消意图仍然优先；
+- SQLite 租约和心跳保证同一任务同一时刻只有一个服务实例拥有执行权；
+- JSONL 事件使用文件锁分配连续序号，旧游标可继续读取，并用 `attempt.started` 区分执行尝试。
+
+恢复是 Benchmark 粒度，不是单样本断点续跑。一个 Benchmark 在中断前尚未形成终态结果时，会从该
+Benchmark 开头重新执行。Performance 的吞吐和延迟只来自同一次完整 attempt。

@@ -193,6 +193,9 @@ class EvaluationStatusResponse(HttpApiModel):
     benchmarks: List[BenchmarkJobState] = Field(default_factory=list)
     result_available: bool = False
     message: Optional[str] = None
+    attempt: int = 0
+    recovery_reason: Optional[str] = None
+    recovery_supported: bool = False
 
     @classmethod
     def from_job(cls, job: EvaluationJob) -> 'EvaluationStatusResponse':
@@ -208,6 +211,9 @@ class EvaluationStatusResponse(HttpApiModel):
             benchmarks=job.benchmarks,
             result_available=job.result is not None,
             message=job.message,
+            attempt=job.attempt,
+            recovery_reason=job.recovery_reason,
+            recovery_supported=job.recovery_supported,
         )
 
 

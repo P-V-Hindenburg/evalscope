@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from evalscope.agent_api.events import (
@@ -52,3 +54,20 @@ def test_event_store_rejects_invalid_or_expired_cursors(tmp_path):
     retained = JobEventStore('eval_test', str(tmp_path))
     with pytest.raises(EventCursorExpiredError):
         retained.page(after_cursor=0)
+
+
+def test_concurrent_event_writers_allocate_unique_sequences(tmp_path):
+    stores = [JobEventStore('eval_test', str(tmp_path)) for _ in range(4)]
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        events = list(
+            executor.map(
+                lambda index: stores[index % len(stores)].append(
+                    'progress.updated', f'event {index}'
+                ),
+                range(40),
+            )
+        )
+
+    assert sorted(event.sequence for event in events) == list(range(1, 41))
+    page = stores[0].page(after_cursor=0, limit=100)
+    assert [event.sequence for event in page.events] == list(range(1, 41))

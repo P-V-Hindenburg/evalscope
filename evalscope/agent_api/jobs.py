@@ -3,20 +3,28 @@
 import hashlib
 import json
 import re
+import socket
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Literal, Optional
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .adapter import CredentialResolver, EvaluationCancelledError, run_evaluation
+from .adapter import CredentialResolver, EvaluationCancelledError, artifact_refs, run_evaluation, sample_summary
 from .backends import run_agent_evaluation, run_performance_test
-from .contracts import EvaluationRequest, EvaluationResult
+from .contracts import BenchmarkResult, EvaluationError, EvaluationRequest, EvaluationResult
 from .events import EventPage, JobEventStore
-from .schemas import AgentEvaluationConfig, AgentEvaluationResult, PerformanceTestConfig, PerformanceTestResult
+from .schemas import (
+    AgentBenchmarkError,
+    AgentEvaluationConfig,
+    AgentEvaluationResult,
+    PerformanceTestConfig,
+    PerformanceTestResult,
+)
 from .store import IdempotencyConflictError, JobStore
 
 TaskType = Literal['capability', 'agent', 'performance']
@@ -32,13 +40,23 @@ JobStatus = Literal[
     'scoring',
     'generating_report',
     'cancellation_requested',
+    'interrupted',
+    'recovering',
     'completed',
     'partial_success',
     'failed',
     'cancelled',
 ]
 BenchmarkJobStatus = Literal[
-    'queued', 'running', 'cancellation_requested', 'completed', 'partial_success', 'failed', 'cancelled'
+    'queued',
+    'running',
+    'cancellation_requested',
+    'interrupted',
+    'recovering',
+    'completed',
+    'partial_success',
+    'failed',
+    'cancelled',
 ]
 
 
@@ -76,6 +94,9 @@ class EvaluationJob(BaseModel):
     benchmarks: List[BenchmarkJobState] = Field(default_factory=list)
     result: Optional[TaskResult] = None
     message: Optional[str] = None
+    attempt: int = 0
+    recovery_reason: Optional[str] = None
+    recovery_supported: bool = False
 
 
 TaskJob = EvaluationJob
@@ -90,6 +111,8 @@ class EvaluationJobManager:
         *,
         store_path: Optional[str] = None,
         job_store: Optional[JobStore] = None,
+        lease_ttl_seconds: float = 30.0,
+        heartbeat_interval_seconds: float = 10.0,
     ):
         if store_path and job_store:
             raise ValueError('store_path and job_store are mutually exclusive')
@@ -101,7 +124,11 @@ class EvaluationJobManager:
         self._benchmark_cancel_events: Dict[str, Dict[str, threading.Event]] = {}
         self._requests: Dict[str, TaskConfig] = {}
         self._event_stores: Dict[str, JobEventStore] = {}
+        self._unit_results: Dict[str, Dict[str, dict]] = {}
         self._store = job_store or (JobStore(store_path) if store_path else None)
+        self._owner_id = f'worker_{uuid4().hex}'
+        self._lease_ttl_seconds = lease_ttl_seconds
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._restore_jobs()
 
     @staticmethod
@@ -136,6 +163,32 @@ class EvaluationJobManager:
             self._cancel_events[job.job_id] = cancel_event
             self._benchmark_cancel_events[job.job_id] = benchmark_events
             self._event_stores[job.job_id] = JobEventStore(job.job_id, record['run_root'])
+            self._unit_results[job.job_id] = dict(record.get('unit_results') or {})
+            if (
+                job.status not in {'completed', 'partial_success', 'failed', 'cancelled', 'interrupted'}
+                and not record['cancel_requested']
+            ):
+                states = [
+                    state.model_copy(update={'status': 'interrupted'})
+                    if state.status in {'running', 'recovering', 'cancellation_requested'}
+                    else state
+                    for state in job.benchmarks
+                ]
+                job = job.model_copy(
+                    update={
+                        'status': 'interrupted',
+                        'updated_at': datetime.now(timezone.utc),
+                        'benchmarks': states,
+                        'progress': job.progress.model_copy(update={'stage': 'interrupted'}),
+                        'message': 'execution was interrupted by service restart',
+                        'recovery_reason': 'SERVICE_RESTARTED',
+                        'recovery_supported': True,
+                    }
+                )
+                self._jobs[job.job_id] = job
+                self._store.save_job(self._job_payload(job))
+                if self._store.lease_seconds_remaining(job.job_id) <= 0:
+                    self._store.interrupt_running_attempts(job.job_id, job.updated_at.isoformat(), 'SERVICE_RESTARTED')
 
     @staticmethod
     def _job_payload(job: EvaluationJob) -> dict:
@@ -272,6 +325,7 @@ class EvaluationJobManager:
             )
             self._requests[job_id] = config
             self._event_stores[job_id] = JobEventStore(job_id, run_root)
+            self._unit_results[job_id] = {}
         noun = 'evaluation' if task_type == 'capability' else f'{task_type} task'
         self._emit(job_id, 'job.queued', f'{noun} queued', data={'task_type': task_type})
         for name in benchmark_ids:
@@ -281,10 +335,217 @@ class EvaluationJobManager:
                 f'benchmark {name} queued',
                 data={'benchmark_id': name},
             )
-        worker = self._run if task_type == 'capability' else self._run_simple_task
-        worker_args = (job_id, config, resolver) if task_type == 'capability' else (job_id, task_type, config, resolver)
-        self._futures[job_id] = self._executor.submit(worker, *worker_args)
+        self._schedule_execution(job_id, task_type, config, resolver, recovery=False)
         return job_id, False
+
+    def recover_pending(self, resolver: CredentialResolver) -> None:
+        """Schedule durable non-terminal tasks; leases prevent duplicate execution."""
+        with self._lock:
+            candidates = [
+                job_id
+                for job_id, job in self._jobs.items()
+                if job.status in {'queued', 'interrupted', 'recovering', 'cancellation_requested'}
+                and job_id not in self._futures
+            ]
+        for job_id in candidates:
+            config = self._requests[job_id]
+            self._schedule_execution(job_id, self._jobs[job_id].task_type, config, resolver, recovery=True)
+
+    def _schedule_execution(
+        self,
+        job_id: str,
+        task_type: TaskType,
+        config: TaskConfig,
+        resolver: CredentialResolver,
+        *,
+        recovery: bool,
+    ) -> None:
+        self._futures[job_id] = self._executor.submit(
+            self._execute_with_lease, job_id, task_type, config, resolver, recovery
+        )
+
+    def _execute_with_lease(
+        self,
+        job_id: str,
+        task_type: TaskType,
+        config: TaskConfig,
+        resolver: CredentialResolver,
+        recovery: bool,
+    ) -> None:
+        if self._store is not None:
+            while not self._store.acquire_lease(job_id, self._owner_id, self._lease_ttl_seconds):
+                if self._cancel_events[job_id].wait(
+                    min(max(self._store.lease_seconds_remaining(job_id), 0.1), self._heartbeat_interval_seconds)
+                ):
+                    self._cancel_before_execution(job_id)
+                    return
+            record = self._store.get_record(job_id)
+            if record is not None:
+                durable_job = EvaluationJob.model_validate(record['job'])
+                if durable_job.status in {'completed', 'partial_success', 'failed', 'cancelled'}:
+                    with self._lock:
+                        self._jobs[job_id] = durable_job
+                        self._unit_results[job_id] = dict(record.get('unit_results') or {})
+                    self._store.release_lease(job_id, self._owner_id)
+                    return
+            attempt = self._store.start_attempt(job_id, self._owner_id, datetime.now(timezone.utc).isoformat())
+        else:
+            attempt = self.status(job_id, refresh=False).attempt + 1
+
+        if self._cancel_events[job_id].is_set() and task_type != 'capability':
+            self._cancel_before_execution(job_id)
+            if self._store is not None:
+                self._store.finish_attempt(
+                    job_id, attempt, self._owner_id, 'cancelled', datetime.now(timezone.utc).isoformat()
+                )
+                self._store.release_lease(job_id, self._owner_id)
+            return
+
+        if recovery and not self._wait_for_recovery_endpoint(job_id, config, attempt):
+            if self._cancel_events[job_id].is_set():
+                self._cancel_before_execution(job_id)
+                early_status = 'cancelled'
+            else:
+                self._update(
+                    job_id,
+                    status='interrupted',
+                    recovery_reason='LEASE_LOST',
+                    recovery_supported=True,
+                    message='execution lease was lost during recovery',
+                )
+                early_status = 'interrupted'
+            if self._store is not None:
+                self._store.finish_attempt(
+                    job_id, attempt, self._owner_id, early_status, datetime.now(timezone.utc).isoformat()
+                )
+                self._store.release_lease(job_id, self._owner_id)
+            return
+
+        if recovery:
+            self._update(
+                job_id,
+                status='recovering',
+                attempt=attempt,
+                recovery_reason='SERVICE_RESTARTED',
+                recovery_supported=True,
+                message='recovering interrupted execution',
+            )
+            self._emit(
+                job_id,
+                'job.recovering',
+                'recovering interrupted execution',
+                data={'attempt': attempt, 'task_type': task_type},
+            )
+        else:
+            self._update(job_id, attempt=attempt, recovery_reason=None, recovery_supported=True)
+        self._emit(
+            job_id,
+            'attempt.started',
+            f'execution attempt {attempt} started',
+            data={'attempt': attempt, 'owner_id': self._owner_id, 'recovery': recovery},
+        )
+
+        stop_heartbeat = threading.Event()
+        lease_lost = threading.Event()
+
+        def heartbeat() -> None:
+            while not stop_heartbeat.wait(self._heartbeat_interval_seconds):
+                if self._store is None:
+                    return
+                lease_ok = self._store.renew_lease(job_id, self._owner_id, self._lease_ttl_seconds)
+                attempt_ok = self._store.heartbeat_attempt(job_id, attempt, self._owner_id)
+                if not lease_ok or not attempt_ok:
+                    lease_lost.set()
+                    self._cancel_events[job_id].set()
+                    return
+
+        heartbeat_thread = threading.Thread(target=heartbeat, name=f'evalscope-heartbeat-{job_id}', daemon=True)
+        if self._store is not None:
+            heartbeat_thread.start()
+        try:
+            execution_config = self._recovery_config(job_id, task_type, config) if recovery else config
+            if execution_config is None:
+                self._finalize_from_unit_results(job_id)
+            elif task_type == 'capability':
+                self._run(job_id, execution_config, resolver)
+            else:
+                self._run_simple_task(job_id, task_type, execution_config, resolver)
+            if lease_lost.is_set():
+                self._update(
+                    job_id,
+                    status='interrupted',
+                    recovery_reason='LEASE_LOST',
+                    recovery_supported=True,
+                    message='execution lease was lost',
+                )
+        finally:
+            stop_heartbeat.set()
+            if heartbeat_thread.is_alive():
+                heartbeat_thread.join(timeout=self._heartbeat_interval_seconds)
+            if self._store is not None:
+                final = self.status(job_id, refresh=False)
+                self._store.finish_attempt(
+                    job_id,
+                    attempt,
+                    self._owner_id,
+                    final.status,
+                    datetime.now(timezone.utc).isoformat(),
+                    final.recovery_reason,
+                )
+                self._store.release_lease(job_id, self._owner_id)
+
+    def _wait_for_recovery_endpoint(self, job_id: str, config: TaskConfig, attempt: int) -> bool:
+        parsed = urlparse(config.target.api_url)
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        if not host:
+            return True
+        announced = False
+        while not self._cancel_events[job_id].is_set():
+            try:
+                with socket.create_connection((host, port), timeout=2.0):
+                    if announced:
+                        self._emit(
+                            job_id,
+                            'recovery.endpoint_ready',
+                            'model endpoint became reachable',
+                            data={'host': host, 'port': port},
+                        )
+                    return True
+            except OSError:
+                if not announced:
+                    self._update(
+                        job_id,
+                        status='recovering',
+                        recovery_reason='MODEL_ENDPOINT_UNAVAILABLE',
+                        recovery_supported=True,
+                        message='waiting for model endpoint before recovery',
+                    )
+                    self._emit(
+                        job_id,
+                        'recovery.waiting_for_endpoint',
+                        'waiting for model endpoint before recovery',
+                        level='warning',
+                        data={'host': host, 'port': port},
+                    )
+                    announced = True
+                self._cancel_events[job_id].wait(min(5.0, max(self._heartbeat_interval_seconds, 0.1)))
+                if self._store is not None:
+                    if not self._store.renew_lease(job_id, self._owner_id, self._lease_ttl_seconds):
+                        return False
+                    self._store.heartbeat_attempt(job_id, attempt, self._owner_id)
+        return False
+
+    def _cancel_before_execution(self, job_id: str) -> None:
+        job = self.status(job_id, refresh=False)
+        if job.task_type == 'capability':
+            for state in job.benchmarks:
+                if state.status not in {'completed', 'partial_success', 'failed', 'cancelled'}:
+                    self._update_benchmark(job_id, state.benchmark_id, status='cancelled')
+            self._set_terminal(job_id, 'cancelled', message='cancelled before recovery')
+        else:
+            self._set_simple_benchmarks(job_id, 'cancelled', message='cancelled before recovery')
+            self._set_simple_terminal(job_id, 'cancelled', message='cancelled before recovery')
 
     @staticmethod
     def _isolate_task_output(job_id: str, task_type: TaskType, config: TaskConfig) -> TaskConfig:
@@ -301,6 +562,99 @@ class EvaluationJobManager:
         if task_type == 'agent':
             return config.work_dir
         return config.output_dir
+
+    def _save_unit_result(self, job_id: str, benchmark_id: str, result: dict) -> None:
+        with self._lock:
+            self._unit_results.setdefault(job_id, {})[benchmark_id] = result
+            if self._store is not None:
+                self._store.save_unit_result(job_id, benchmark_id, result, datetime.now(timezone.utc).isoformat())
+
+    def _recovery_config(self, job_id: str, task_type: TaskType, config: TaskConfig) -> Optional[TaskConfig]:
+        if task_type == 'performance':
+            attempt = self.status(job_id, refresh=False).attempt
+            return config.model_copy(update={'output_dir': str(Path(config.output_dir) / f'attempt-{attempt}')})
+        terminal = {'completed', 'partial_success', 'failed', 'cancelled'}
+        states = {state.benchmark_id: state.status for state in self.status(job_id, refresh=False).benchmarks}
+        pending = [name for name in config.benchmarks if states.get(name) not in terminal]
+        if not pending:
+            return None
+        options = {name: value for name, value in config.benchmark_options.items() if name in pending}
+        return config.model_copy(update={'benchmarks': pending, 'benchmark_options': options})
+
+    def _merge_capability_result(self, job_id: str, current: EvaluationResult) -> EvaluationResult:
+        stored_payloads = self._unit_results.get(job_id, {})
+        saved = {
+            name: BenchmarkResult.model_validate({key: value for key, value in payload.items() if key != '_error'})
+            for name, payload in stored_payloads.items()
+            if 'benchmark_id' in payload
+        }
+        saved.update({item.benchmark_id: item for item in current.benchmarks})
+        original = self._requests[job_id]
+        ordered = [saved[name] for name in original.benchmarks if name in saved]
+        completed = [item for item in ordered if item.status in {'completed', 'partial_success'}]
+        if any(item.status == 'cancelled' for item in ordered):
+            status = 'partial_success' if completed else 'cancelled'
+        elif any(item.status == 'failed' for item in ordered):
+            status = 'partial_success' if completed else 'failed'
+        elif any(item.status == 'partial_success' or item.incomplete for item in ordered):
+            status = 'partial_success'
+        else:
+            status = 'completed'
+        prior_errors = [
+            EvaluationError.model_validate(payload['_error'])
+            for payload in stored_payloads.values()
+            if payload.get('_error')
+        ]
+        error_keys = {(item.code, tuple(item.benchmarks)) for item in current.errors}
+        errors = list(current.errors) + [
+            item for item in prior_errors if (item.code, tuple(item.benchmarks)) not in error_keys
+        ]
+        return current.model_copy(
+            update={
+                'status': status,
+                'benchmarks': ordered,
+                'sample_summary': sample_summary(ordered, {}),
+                'artifacts': [artifact_refs(item.artifact_root) for item in ordered if item.artifact_root],
+                'errors': errors,
+            }
+        )
+
+    def _merge_agent_result(self, job_id: str, current: AgentEvaluationResult) -> AgentEvaluationResult:
+        if not self._unit_results.get(job_id):
+            return current
+        summary = {}
+        errors = {}
+        for name, payload in self._unit_results.get(job_id, {}).items():
+            if 'summary' in payload:
+                summary[name] = payload['summary']
+            if 'error' in payload:
+                errors[name] = AgentBenchmarkError.model_validate(payload['error'])
+        summary.update(current.summary)
+        errors.update(current.errors)
+        status = 'completed' if not errors else 'partial_success' if summary else 'failed'
+        original = self._requests[job_id]
+        benchmark_roots = dict(current.artifacts.benchmark_roots)
+        for name in original.benchmarks:
+            safe_name = re.sub(r'[^a-zA-Z0-9_.-]+', '-', name).strip('-') or 'benchmark'
+            benchmark_roots.setdefault(name, str(Path(original.work_dir) / safe_name))
+        return current.model_copy(
+            update={
+                'status': status,
+                'summary': summary,
+                'errors': errors,
+                'artifacts': current.artifacts.model_copy(
+                    update={'root': original.work_dir, 'benchmark_roots': benchmark_roots}
+                ),
+                'provenance': current.provenance.model_copy(update={'benchmarks': list(original.benchmarks)}),
+            }
+        )
+
+    def _finalize_from_unit_results(self, job_id: str) -> None:
+        existing = self.status(job_id, refresh=False).result
+        if existing is not None:
+            self._update(job_id, status=existing.status, recovery_reason=None, recovery_supported=True)
+            return
+        self._set_simple_terminal(job_id, 'failed', message='no recoverable result snapshot was available')
 
     def _set_stage(self, job_id: str, stage: JobStatus) -> None:
         job = self.status(job_id, refresh=False)
@@ -326,6 +680,7 @@ class EvaluationJobManager:
                 stage_callback=lambda stage: self._set_stage(job_id, stage),
                 progress_callback=lambda event: self._apply_progress_event(job_id, event),
             )
+            result = self._merge_capability_result(job_id, result)
             self._refresh_progress(job_id)
             job = self.status(job_id, refresh=False)
             total = result.sample_summary.planned or job.progress.total
@@ -375,8 +730,9 @@ class EvaluationJobManager:
                     resolver,
                     progress_callback=lambda event: self._apply_agent_progress_event(job_id, event),
                 )
+                result = self._merge_agent_result(job_id, result)
                 terminal_status = result.status
-                total = len(config.benchmarks)
+                total = len(self._requests[job_id].benchmarks)
                 self._sync_agent_results(job_id, result)
             else:
                 if not isinstance(config, PerformanceTestConfig):
@@ -494,6 +850,8 @@ class EvaluationJobManager:
 
         completed = index
         percent = round(completed * 100 / total, 1) if total else 0.0
+        if event.get('result') is not None:
+            self._save_unit_result(job_id, benchmark_id, event['result'])
         if event_name == 'benchmark_completed':
             self._update_benchmark(job_id, benchmark_id, status='completed', percent=100.0)
             event_type = 'benchmark.completed'
@@ -658,6 +1016,11 @@ class EvaluationJobManager:
 
     def _apply_progress_event(self, job_id: str, event: dict) -> None:
         event_name = event.get('event')
+        if event.get('benchmark_id') and event.get('result') is not None:
+            payload = dict(event['result'])
+            if event.get('error'):
+                payload['_error'] = event['error']
+            self._save_unit_result(job_id, event['benchmark_id'], payload)
         if event_name == 'plan':
             planned = event.get('planned_samples')
             self._update_progress(
@@ -950,7 +1313,13 @@ class EvaluationJobManager:
         with self._lock:
             if job_id not in self._jobs:
                 raise KeyError(f'unknown job_id: {job_id}')
-            terminal = self._jobs[job_id].status in {'completed', 'partial_success', 'failed', 'cancelled'}
+            terminal = self._jobs[job_id].status in {
+                'completed',
+                'partial_success',
+                'failed',
+                'cancelled',
+                'interrupted',
+            }
             task_type = self._jobs[job_id].task_type
         if refresh and not terminal and task_type == 'capability':
             self._refresh_progress(job_id)

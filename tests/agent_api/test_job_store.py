@@ -135,7 +135,7 @@ def test_job_store_upgrades_schema_v1_without_dropping_jobs(tmp_path):
     JobStore(str(database))
 
     with sqlite3.connect(database) as connection:
-        assert connection.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == 4
         assert connection.execute('SELECT job_id FROM jobs').fetchone()[0] == 'existing-job'
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert 'idempotency_keys' in tables
@@ -290,3 +290,44 @@ def test_http_idempotency_replay_conflict_and_lookup(tmp_path, monkeypatch):
     assert lookup.json()['job_id'] == first.json()['job_id']
     assert conflict.status_code == 409
     assert conflict.json()['error']['code'] == 'IDEMPOTENCY_KEY_REUSED'
+
+
+
+def _store_payload(job_id):
+    timestamp = '2026-12-05T00:00:00+00:00'
+    return {
+        'job_id': job_id, 'task_type': 'capability', 'status': 'queued',
+        'created_at': timestamp, 'updated_at': timestamp,
+        'progress': {'stage': 'queued'},
+        'benchmarks': [{'benchmark_id': 'gsm8k', 'status': 'queued'}],
+        'result': None, 'message': None, 'attempt': 0,
+        'recovery_reason': None, 'recovery_supported': False,
+    }
+
+def test_job_store_lease_is_exclusive_and_attempts_are_durable(tmp_path):
+    import time
+
+    store = JobStore(str(tmp_path / 'jobs.sqlite3'))
+    job = _store_payload('lease-job')
+    store.create_job(job=job, request=_request(tmp_path).model_dump(mode='json'), run_root=str(tmp_path / 'run'))
+
+    assert store.acquire_lease('lease-job', 'owner-a', 0.05) is True
+    assert store.acquire_lease('lease-job', 'owner-b', 0.05) is False
+    attempt = store.start_attempt('lease-job', 'owner-a', job['created_at'])
+    assert attempt == 1
+    assert store.heartbeat_attempt('lease-job', attempt, 'owner-a') is True
+    time.sleep(0.06)
+    assert store.acquire_lease('lease-job', 'owner-b', 1.0) is True
+    store.finish_attempt('lease-job', attempt, 'owner-a', 'interrupted', job['updated_at'], 'LEASE_EXPIRED')
+    store.release_lease('lease-job', 'owner-b')
+
+
+def test_job_store_persists_unit_results(tmp_path):
+    store = JobStore(str(tmp_path / 'jobs.sqlite3'))
+    job = _store_payload('unit-job')
+    store.create_job(job=job, request=_request(tmp_path).model_dump(mode='json'), run_root=str(tmp_path / 'run'))
+    payload = {'benchmark_id': 'gsm8k', 'status': 'completed'}
+    store.save_unit_result('unit-job', 'gsm8k', payload, job['updated_at'])
+
+    assert store.load_unit_results('unit-job') == {'gsm8k': payload}
+    assert store.get_record('unit-job')['unit_results'] == {'gsm8k': payload}

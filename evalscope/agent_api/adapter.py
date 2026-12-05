@@ -628,6 +628,7 @@ def run_evaluation(
                         'event': 'benchmark_cancelled',
                         'benchmark_id': benchmark_id,
                         'reason': 'job cancellation' if globally_cancelled else 'benchmark cancellation',
+                        'result': result_groups[-1][0].model_dump(mode='json'),
                     }
                 )
             continue
@@ -685,15 +686,19 @@ def run_evaluation(
                 payload = {
                     'event': terminal_event,
                     'benchmark_id': benchmark_id,
+                    'result': item.model_dump(mode='json') if item is not None else None,
                     'current': current,
                     'total': total,
                     'percent': round(current * 100 / total, 2) if current is not None and total else 0.0,
                 }
                 if terminal_event == 'benchmark_failed':
-                    payload['error'] = {
-                        'code': 'NO_VALID_METRICS',
-                        'message': 'evaluation finished without any valid scored metric',
-                    }
+                    payload['error'] = EvaluationError(
+                        code='NO_VALID_METRICS',
+                        stage='result',
+                        category='invalid_result',
+                        message='evaluation finished without any valid scored metric',
+                        benchmarks=[benchmark_id],
+                    ).model_dump(mode='json')
                 progress_callback(payload)
             if cleanup_timed_out:
                 errors.append(
@@ -739,6 +744,7 @@ def run_evaluation(
                         'event': 'benchmark_cancelled',
                         'benchmark_id': benchmark_id,
                         'reason': 'job cancellation' if globally_cancelled else 'benchmark cancellation',
+                        'result': result_groups[-1][0].model_dump(mode='json'),
                     }
                 )
         except Exception as exc:
@@ -779,6 +785,7 @@ def run_evaluation(
                         'event': 'benchmark_failed',
                         'benchmark_id': benchmark_id,
                         'error': error.model_dump(mode='json'),
+                        'result': result_groups[-1][0].model_dump(mode='json'),
                     }
                 )
         if progress_callback:

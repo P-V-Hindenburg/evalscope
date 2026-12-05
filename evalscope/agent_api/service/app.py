@@ -1,6 +1,7 @@
 """FastAPI application exposing the agent-facing evaluation API."""
 
 import subprocess
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -186,11 +187,19 @@ def create_app(
         backend for backend in ('capability', 'agent', 'performance') if backend not in unavailable_backends
     ]
 
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if job_manager is None:
+            manager.recover_pending(resolver)
+        yield
+
     application = FastAPI(
         title='EvalScope Agent API',
         version='0.1.0',
         description='Asynchronous capability, Agent, and performance tasks for upper-level agents.',
+        lifespan=lifespan,
     )
+
     router = APIRouter(prefix='/v1', dependencies=[Depends(authenticate)])
 
     @application.exception_handler(HTTPException)

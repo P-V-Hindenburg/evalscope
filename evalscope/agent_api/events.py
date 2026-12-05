@@ -6,6 +6,7 @@ contract independent from the in-memory job registry and ready for a future
 persistent scheduler.
 """
 
+import fcntl
 import json
 import os
 import threading
@@ -76,23 +77,27 @@ class JobEventStore:
         data: Optional[Dict[str, Any]] = None,
     ) -> RunEvent:
         with self._lock:
-            event = RunEvent(
-                sequence=self._next_sequence,
-                timestamp=datetime.now(timezone.utc),
-                type=event_type,
-                level=level,
-                message=message,
-                data=data or {},
-            )
-            payload = event.model_dump_json() + '\n'
-            descriptor = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+            descriptor = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_RDWR, 0o600)
             try:
-                os.write(descriptor, payload.encode('utf-8'))
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                with os.fdopen(os.dup(descriptor), 'r', encoding='utf-8') as reader:
+                    existing = [line for line in reader if line.strip()]
+                sequence = RunEvent.model_validate_json(existing[-1]).sequence + 1 if existing else 1
+                event = RunEvent(
+                    sequence=sequence,
+                    timestamp=datetime.now(timezone.utc),
+                    type=event_type,
+                    level=level,
+                    message=message,
+                    data=data or {},
+                )
+                os.write(descriptor, (event.model_dump_json() + '\n').encode('utf-8'))
                 os.fsync(descriptor)
+                self._next_sequence = sequence + 1
+                return event
             finally:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
-            self._next_sequence += 1
-            return event
 
     def page(self, after_cursor: int = 0, limit: int = 100) -> EventPage:
         if after_cursor < 0:
