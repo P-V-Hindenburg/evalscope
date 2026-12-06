@@ -211,3 +211,21 @@ prediction JSONL、review JSONL、JSON report 和 HTML report，说明 VLM 图�
 自动化回归覆盖 SQLite schema 升级、私有文件权限、任务和取消意图恢复、幂等并发重试、租约互斥、
 执行 attempt、逐 Benchmark 结果快照、Capability 未完成项筛选与结果合并，以及 Performance 独立
 执行窗口。完整 `tests/agent_api` 回归通过后才允许提交；正式服务切换和生产重启演练不属于本次代码修改。
+
+
+## 2026-12-06 重启恢复真实验收
+
+在独立端口和独立 SQLite 数据库上对提交 `3b0e3d1` 进行了强制终止与重启验证，未切换正式服务：
+
+- Capability：`gsm8k` 完成、`hellaswag` 运行中时终止 API。重启后沿用原 `job_id`，进入 attempt 2，
+  `gsm8k` 未重复执行，只恢复 `hellaswag`；最终两项均为 `completed`，各处理 5 条。
+- Agent：`general_fc/default` 运行中终止 API。重启后沿用原 `job_id` 从 attempt 2 重新执行该未完成
+  Benchmark，最终 5 条完成，结果与错误结构正常。当前环境只有 `general_fc` 的最小依赖，多 Agent
+  Benchmark 的已完成项保留由自动化回归覆盖。
+- Performance：20 请求、并发 1 的非流式窗口运行中终止 API。重启后进入 attempt 2，在独立
+  `attempt-2` 目录完整重跑，最终进度 `20/20`；结果只包含第二次完整窗口，不混算中断窗口。
+- 三类任务的事件序号在重启前后连续，均包含 attempt 1、`job.recovering` 和 attempt 2。
+
+验收中发现恢复完成后 `message` 仍残留“recovering interrupted execution”，已在后续提交中清空终态
+恢复提示并增加回归断言。Performance 模型端点不支持流式响应，因此有效验收使用 `stream=false`；
+首次流式请求按预期在连接检查阶段失败，不计入恢复结论。
