@@ -127,6 +127,7 @@ def test_restart_recovers_only_unfinished_unit_with_same_job_id(tmp_path, monkey
     assert job.job_id == job_id
     assert submitted == [['hellaswag']]
     assert job.status == 'completed'
+    assert job.message is None
     assert job.attempt == 1
     assert [item.benchmark_id for item in job.result.benchmarks] == ['gsm8k', 'hellaswag']
     sequences = [event.sequence for event in restored.events(job_id, limit=100).events]

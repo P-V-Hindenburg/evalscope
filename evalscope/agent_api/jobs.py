@@ -652,7 +652,7 @@ class EvaluationJobManager:
     def _finalize_from_unit_results(self, job_id: str) -> None:
         existing = self.status(job_id, refresh=False).result
         if existing is not None:
-            self._update(job_id, status=existing.status, recovery_reason=None, recovery_supported=True)
+            self._update(job_id, status=existing.status, message=None, recovery_reason=None, recovery_supported=True)
             return
         self._set_simple_terminal(job_id, 'failed', message='no recoverable result snapshot was available')
 
@@ -699,7 +699,7 @@ class EvaluationJobManager:
                     'stage': result.status,
                 }
             )
-            self._update(job_id, status=result.status, result=result, progress=terminal_progress)
+            self._update(job_id, status=result.status, result=result, progress=terminal_progress, message=None)
             self._sync_benchmark_results(job_id, result)
             self._emit(
                 job_id,
@@ -763,7 +763,7 @@ class EvaluationJobManager:
                     'stage': terminal_status,
                 }
             )
-            self._update(job_id, status=terminal_status, result=result, progress=progress)
+            self._update(job_id, status=terminal_status, result=result, progress=progress, message=None)
             self._emit(
                 job_id,
                 'job.progress_updated',
