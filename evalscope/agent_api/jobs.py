@@ -14,14 +14,21 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from evalscope import __version__
+
 from .adapter import CredentialResolver, EvaluationCancelledError, artifact_refs, run_evaluation, sample_summary
 from .backends import run_agent_evaluation, run_performance_test
 from .contracts import BenchmarkResult, EvaluationError, EvaluationRequest, EvaluationResult
 from .events import EventPage, JobEventStore
+from .execution import IsolatedTaskCancelled, run_isolated_task
 from .schemas import (
     AgentBenchmarkError,
+    AgentEvaluationArtifacts,
     AgentEvaluationConfig,
+    AgentEvaluationProvenance,
     AgentEvaluationResult,
+    PerformanceArtifacts,
+    PerformanceProvenance,
     PerformanceTestConfig,
     PerformanceTestResult,
 )
@@ -113,6 +120,7 @@ class EvaluationJobManager:
         job_store: Optional[JobStore] = None,
         lease_ttl_seconds: float = 30.0,
         heartbeat_interval_seconds: float = 10.0,
+        isolate_simple_tasks: bool = True,
     ):
         if store_path and job_store:
             raise ValueError('store_path and job_store are mutually exclusive')
@@ -129,6 +137,7 @@ class EvaluationJobManager:
         self._owner_id = f'worker_{uuid4().hex}'
         self._lease_ttl_seconds = lease_ttl_seconds
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._isolate_simple_tasks = isolate_simple_tasks
         self._restore_jobs()
 
     @staticmethod
@@ -725,15 +734,23 @@ class EvaluationJobManager:
             if task_type == 'agent':
                 if not isinstance(config, AgentEvaluationConfig):
                     raise TypeError('agent tasks require AgentEvaluationConfig')
-                result: TaskResult = run_agent_evaluation(
-                    config,
-                    resolver,
-                    progress_callback=lambda event: self._apply_agent_progress_event(job_id, event),
-                )
+
+                def progress_callback(event: dict) -> None:
+                    self._apply_agent_progress_event(job_id, event)
+
+                if self._isolate_simple_tasks:
+                    result: TaskResult = run_isolated_task(
+                        task_type,
+                        config,
+                        resolver,
+                        progress_callback=progress_callback,
+                        cancel_event=self._cancel_events[job_id],
+                    )
+                else:
+                    result = run_agent_evaluation(config, resolver, progress_callback=progress_callback)
                 result = self._merge_agent_result(job_id, result)
                 terminal_status = result.status
                 total = len(self._requests[job_id].benchmarks)
-                self._sync_agent_results(job_id, result)
             else:
                 if not isinstance(config, PerformanceTestConfig):
                     raise TypeError('performance tasks require PerformanceTestConfig')
@@ -745,8 +762,16 @@ class EvaluationJobManager:
                     'performance test started',
                     data={'total_requests': total},
                 )
-                result = run_performance_test(config, resolver)
-                terminal_status = 'completed'
+                if self._isolate_simple_tasks:
+                    result = run_isolated_task(
+                        task_type,
+                        config,
+                        resolver,
+                        cancel_event=self._cancel_events[job_id],
+                    )
+                else:
+                    result = run_performance_test(config, resolver)
+                terminal_status = result.status
                 total = self._performance_completed_requests(result)
             job = self.status(job_id, refresh=False)
             completed = total or 0
@@ -763,7 +788,22 @@ class EvaluationJobManager:
                     'stage': terminal_status,
                 }
             )
-            self._update(job_id, status=terminal_status, result=result, progress=progress, message=None)
+            with self._lock:
+                if self._cancel_events[job_id].is_set():
+                    raise IsolatedTaskCancelled('task cancelled by caller')
+                if task_type == 'agent':
+                    self._sync_agent_results(job_id, result)
+                current = self._jobs[job_id]
+                self._jobs[job_id] = current.model_copy(
+                    update={
+                        'status': terminal_status,
+                        'result': result,
+                        'progress': progress,
+                        'message': None,
+                        'updated_at': datetime.now(timezone.utc),
+                    }
+                )
+                self._persist_job_locked(job_id)
             self._emit(
                 job_id,
                 'job.progress_updated',
@@ -786,10 +826,129 @@ class EvaluationJobManager:
                 else 'info',
                 data={'status': terminal_status, 'task_type': task_type},
             )
+        except IsolatedTaskCancelled:
+            self._finalize_simple_cancellation(job_id, message='cancelled by caller')
         except Exception as exc:
             if task_type == 'agent':
                 self._set_unfinished_benchmarks_failed(job_id, str(exc))
             self._set_simple_terminal(job_id, 'failed', message=str(exc))
+
+    def _finalize_simple_cancellation(self, job_id: str, *, message: str) -> None:
+        """Persist a terminal cancellation result after the worker process exits."""
+
+        cancelled_benchmarks = []
+        with self._lock:
+            job = self._jobs[job_id]
+            if job.status in {'completed', 'partial_success', 'failed', 'cancelled'}:
+                return
+            config = self._requests[job_id]
+            unit_results = dict(self._unit_results.get(job_id, {}))
+            states = []
+            for state in job.benchmarks:
+                payload = unit_results.get(state.benchmark_id, {})
+                if state.status in {'completed', 'partial_success', 'failed'}:
+                    states.append(state.model_copy(update={'result_available': bool(payload)}))
+                    continue
+                cancelled_benchmarks.append(state.benchmark_id)
+                states.append(
+                    state.model_copy(
+                        update={
+                            'status': 'cancelled',
+                            'result_available': bool(payload),
+                            'message': message,
+                        }
+                    )
+                )
+
+            if job.task_type == 'agent':
+                if not isinstance(config, AgentEvaluationConfig):
+                    raise TypeError('agent tasks require AgentEvaluationConfig')
+                summary = {name: payload['summary'] for name, payload in unit_results.items() if 'summary' in payload}
+                errors = {
+                    name: AgentBenchmarkError.model_validate(payload['error'])
+                    for name, payload in unit_results.items()
+                    if 'error' in payload
+                }
+                benchmark_roots = {
+                    name: str(
+                        Path(config.work_dir) / (re.sub(r'[^a-zA-Z0-9_.-]+', '-', name).strip('-') or 'benchmark')
+                    )
+                    for name in config.benchmarks
+                }
+                result: TaskResult = AgentEvaluationResult(
+                    status='cancelled',
+                    summary=summary,
+                    errors=errors,
+                    artifacts=AgentEvaluationArtifacts(root=config.work_dir, benchmark_roots=benchmark_roots),
+                    provenance=AgentEvaluationProvenance(
+                        evalscope_version=__version__,
+                        model_id=config.target.model_id,
+                        api_url=config.target.api_url,
+                        eval_type=config.target.eval_type,
+                        dataset_hub=config.dataset_hub,
+                        benchmarks=list(config.benchmarks),
+                    ),
+                )
+                total = len(config.benchmarks)
+                completed = sum(state.status in {'completed', 'partial_success', 'failed'} for state in states)
+            else:
+                if not isinstance(config, PerformanceTestConfig):
+                    raise TypeError('performance tasks require PerformanceTestConfig')
+                result = PerformanceTestResult(
+                    status='cancelled',
+                    metrics_partial=True,
+                    summary={},
+                    artifacts=PerformanceArtifacts(output_dir=config.output_dir),
+                    provenance=PerformanceProvenance(
+                        evalscope_version=__version__,
+                        model_id=config.target.model_id,
+                        api_url=config.target.api_url,
+                        api=config.target.api,
+                        dataset=config.dataset,
+                    ),
+                )
+                total = self._performance_request_total(config)
+                completed = 0
+            percent = round(completed * 100 / total, 1) if total else 0.0
+            progress = job.progress.model_copy(
+                update={
+                    'current': completed,
+                    'total': total,
+                    'percent': percent,
+                    'total_is_estimate': False,
+                    'current_benchmark': None,
+                    'completed_groups': completed if job.task_type == 'agent' else 0,
+                    'current_group': None,
+                    'current_group_benchmarks': [],
+                    'stage': 'cancelled',
+                }
+            )
+            self._jobs[job_id] = job.model_copy(
+                update={
+                    'status': 'cancelled',
+                    'benchmarks': states,
+                    'result': result,
+                    'progress': progress,
+                    'message': message,
+                    'updated_at': datetime.now(timezone.utc),
+                }
+            )
+            self._persist_job_locked(job_id)
+        for benchmark_id in cancelled_benchmarks:
+            self._emit(
+                job_id,
+                'benchmark.cancelled',
+                f'benchmark {benchmark_id} cancelled',
+                level='warning',
+                data={'benchmark_id': benchmark_id},
+            )
+        self._emit(
+            job_id,
+            'job.cancelled',
+            message,
+            level='warning',
+            data={'status': 'cancelled', 'task_type': job.task_type},
+        )
 
     @staticmethod
     def _performance_request_total(config: PerformanceTestConfig) -> int:
@@ -1332,28 +1491,32 @@ class EvaluationJobManager:
     def cancel(self, job_id: str, benchmarks: Optional[List[str]] = None) -> bool:
         if job_id not in self._cancel_events:
             raise KeyError(f'unknown job_id: {job_id}')
-        future = self._futures.get(job_id)
-        if future is not None and future.done():
-            return False
         job = self.status(job_id, refresh=False)
         if job.status in {'completed', 'partial_success', 'failed', 'cancelled'}:
             return False
         if job.task_type != 'capability':
             if benchmarks:
                 raise ValueError('benchmark-level cancellation is only supported for capability tasks')
-            if future is None:
+            future = self._futures.get(job_id)
+            with self._lock:
+                if self._cancel_events[job_id].is_set():
+                    return True
                 if self._store is not None:
                     self._store.set_cancel_requested(job_id)
-                self._cancel_events[job_id].set()
                 self._update(job_id, status='cancellation_requested', message='cancellation requested')
-                return True
-            if not future.cancel():
-                return False
-            if self._store is not None:
-                self._store.set_cancel_requested(job_id)
-            self._cancel_events[job_id].set()
-            self._set_simple_benchmarks(job_id, 'cancelled', message='cancelled before execution')
-            self._set_simple_terminal(job_id, 'cancelled', message='cancelled before execution')
+                for state in job.benchmarks:
+                    if state.status in {'queued', 'running'}:
+                        self._update_benchmark(job_id, state.benchmark_id, status='cancellation_requested')
+                self._cancel_events[job_id].set()
+            self._emit(
+                job_id,
+                'job.cancellation_requested',
+                f'{job.task_type} task cancellation requested',
+                level='warning',
+                data={'task_type': job.task_type},
+            )
+            if future is None or future.cancel():
+                self._finalize_simple_cancellation(job_id, message='cancelled before execution')
             return True
         requested = list(benchmarks or [])
         if requested:

@@ -726,8 +726,11 @@ curl -i -sS -X DELETE \
 取消语义：
 
 - `capability`：运行中可请求取消，任务先进入 `cancellation_requested`，随后进入 `cancelled`。
-- `agent` 和 `performance`：当前只能取消仍在执行器队列中的任务；开始运行后返回 HTTP 409
-  `JOB_CANCELLATION_NOT_AVAILABLE`。
+- `agent` 和 `performance`：排队和运行中的任务都可请求取消。运行中的后端在独立进程组内执行，取消时先发送
+  终止信号，超过宽限期仍未退出则强制结束；确认进程退出后任务进入 `cancelled`。
+- Agent 取消结果会保留已经完成或失败的 Benchmark 结果，并将当前及尚未开始的 Benchmark 标记为
+  `cancelled`。Performance 第一版不提供逐请求结果快照，取消结果中的 `metrics_partial=true`，且 `summary`
+  可能为空；输出目录中已经落盘的原始文件仍会保留。
 - 已经处于终态的任务返回 HTTP 409 `JOB_ALREADY_TERMINAL`。
 - 不存在的任务返回 HTTP 404 `JOB_NOT_FOUND`。
 
@@ -836,7 +839,7 @@ curl -sS -X POST "$API_BASE/v1/evaluations/preflight" \
 - 配置 `EVALSCOPE_JOB_DB_PATH` 后，任务状态、结果索引、取消意图和幂等键会持久化；调度器仍在单个
   FastAPI 进程内，因此必须使用一个 Uvicorn worker。
 - 服务重启后旧 `job_id`、事件和已有结果可以继续查询；服务通过租约保证单一执行者，并自动恢复未完成任务。Capability 和 Agent 从未完成的 Benchmark 继续，Performance 使用新的 attempt 目录重跑完整窗口，避免跨窗口混算指标。
-- `agent` 和 `performance` 任务开始运行后暂不支持强制中断。
+- Performance 运行中取消不会生成逐请求指标快照，取消结果以 `metrics_partial=true` 明确标识。
 - `artifacts` 返回服务器本地路径，尚未提供远程文件下载接口。
 - 客户端不能指定服务端数据路径、Tokenizer 路径或输出目录。
 - 事件通过游标轮询获取，当前不提供 Webhook 或 SSE。

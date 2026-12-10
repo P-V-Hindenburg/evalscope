@@ -219,15 +219,15 @@ def test_unified_routes_return_structured_unknown_job_errors() -> None:
     assert response.json()['error']['code'] == 'JOB_NOT_FOUND'
 
 
-def test_running_simple_job_reports_cancellation_limit() -> None:
+def test_running_simple_job_accepts_cancellation() -> None:
     manager = UnifiedJobManager()
     manager.job = manager.job.model_copy(update={'status': 'running_model'})
-    manager.cancel = lambda job_id, benchmarks=None: False
+    manager.cancel = lambda job_id, benchmarks=None: True
 
     response = _client(manager).delete('/v1/jobs/job_test', headers=_headers())
 
-    assert response.status_code == 409
-    assert response.json()['error']['code'] == 'JOB_CANCELLATION_NOT_AVAILABLE'
+    assert response.status_code == 202
+    assert response.json()['accepted'] is True
 
 
 def test_performance_dependency_failure_is_rejected_before_queueing(monkeypatch) -> None:

@@ -118,7 +118,7 @@ class AgentEvaluationResult(AgentApiModel):
     """Structured result returned to the unified FastAPI task lifecycle."""
 
     task_type: Literal['agent'] = 'agent'
-    status: Literal['completed', 'partial_success', 'failed'] = 'completed'
+    status: Literal['completed', 'partial_success', 'failed', 'cancelled'] = 'completed'
     summary: Dict[str, Any]
     errors: Dict[str, AgentBenchmarkError] = Field(default_factory=dict)
     artifacts: AgentEvaluationArtifacts

@@ -422,7 +422,7 @@ def create_app(
             _raise_http_error(
                 status.HTTP_409_CONFLICT,
                 'JOB_CANCELLATION_NOT_AVAILABLE',
-                f'running {job.task_type} jobs cannot be interrupted yet',
+                f'job {job_id} cannot be interrupted in its current state',
             )
         updated = manager.status(job_id, refresh=False)
         return JobCancellationResponse(job_id=job_id, accepted=True, status=updated.status)

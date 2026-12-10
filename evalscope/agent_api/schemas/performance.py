@@ -112,6 +112,8 @@ class PerformanceTestResult(AgentApiModel):
     """Structured performance result returned to the unified task lifecycle."""
 
     task_type: Literal['performance'] = 'performance'
+    status: Literal['completed', 'cancelled'] = 'completed'
+    metrics_partial: bool = False
     summary: Dict[str, Any]
     artifacts: PerformanceArtifacts
     provenance: PerformanceProvenance

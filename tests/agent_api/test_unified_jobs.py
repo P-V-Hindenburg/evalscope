@@ -1,4 +1,7 @@
+import threading
+
 from evalscope.agent_api import EvaluationRequest, ModelTarget
+from evalscope.agent_api.execution import IsolatedTaskCancelled
 from evalscope.agent_api.jobs import EvaluationJobManager
 from evalscope.agent_api.schemas import (
     AgentBenchmarkError,
@@ -23,7 +26,7 @@ def _model_target() -> ModelTarget:
 
 
 def test_submit_keeps_capability_compatibility(monkeypatch) -> None:
-    manager = EvaluationJobManager(max_workers=1)
+    manager = EvaluationJobManager(max_workers=1, isolate_simple_tasks=False)
     request = EvaluationRequest(target=_model_target(), benchmarks=['gsm8k'])
     captured = {}
 
@@ -43,7 +46,7 @@ def test_submit_keeps_capability_compatibility(monkeypatch) -> None:
 
 
 def test_submit_agent_task_uses_agent_backend(monkeypatch, tmp_path) -> None:
-    manager = EvaluationJobManager(max_workers=1)
+    manager = EvaluationJobManager(max_workers=1, isolate_simple_tasks=False)
     config = AgentEvaluationConfig(
         target=_model_target(),
         benchmarks=['tau2_bench'],
@@ -82,7 +85,7 @@ def test_submit_agent_task_uses_agent_backend(monkeypatch, tmp_path) -> None:
 
 
 def test_submit_performance_task_uses_performance_backend(monkeypatch, tmp_path) -> None:
-    manager = EvaluationJobManager(max_workers=1)
+    manager = EvaluationJobManager(max_workers=1, isolate_simple_tasks=False)
     config = PerformanceTestConfig(
         target=PerformanceTarget(
             model_id='test-model',
@@ -125,7 +128,7 @@ def test_submit_performance_task_uses_performance_backend(monkeypatch, tmp_path)
 
 
 def test_performance_task_omits_unknown_terminal_counts(monkeypatch, tmp_path) -> None:
-    manager = EvaluationJobManager(max_workers=1)
+    manager = EvaluationJobManager(max_workers=1, isolate_simple_tasks=False)
     config = PerformanceTestConfig(
         target=PerformanceTarget(
             model_id='test-model',
@@ -160,7 +163,7 @@ def test_performance_task_omits_unknown_terminal_counts(monkeypatch, tmp_path) -
 
 
 def test_agent_task_tracks_each_benchmark_and_returns_partial_success(monkeypatch, tmp_path) -> None:
-    manager = EvaluationJobManager(max_workers=1)
+    manager = EvaluationJobManager(max_workers=1, isolate_simple_tasks=False)
     config = AgentEvaluationConfig(
         target=_model_target(),
         benchmarks=['general_fc', 'tau2_bench'],
@@ -246,7 +249,7 @@ def test_agent_task_tracks_each_benchmark_and_returns_partial_success(monkeypatc
 
 
 def test_simple_task_failure_sets_failed_status(monkeypatch, tmp_path) -> None:
-    manager = EvaluationJobManager(max_workers=1)
+    manager = EvaluationJobManager(max_workers=1, isolate_simple_tasks=False)
     config = PerformanceTestConfig(
         target=PerformanceTarget(
             model_id='test-model',
@@ -272,7 +275,7 @@ def test_simple_task_failure_sets_failed_status(monkeypatch, tmp_path) -> None:
 
 
 def test_submit_task_rejects_config_type_mismatch() -> None:
-    manager = EvaluationJobManager(max_workers=1)
+    manager = EvaluationJobManager(max_workers=1, isolate_simple_tasks=False)
     config = EvaluationRequest(target=_model_target(), benchmarks=['gsm8k'])
 
     try:
@@ -281,3 +284,104 @@ def test_submit_task_rejects_config_type_mismatch() -> None:
         assert str(exc) == 'agent tasks require AgentEvaluationConfig'
     else:
         raise AssertionError('expected a task/config type mismatch')
+
+
+def test_running_agent_cancellation_preserves_completed_benchmark(monkeypatch, tmp_path) -> None:
+    manager = EvaluationJobManager(max_workers=1)
+    started = threading.Event()
+    release = threading.Event()
+    config = AgentEvaluationConfig(
+        target=_model_target(),
+        benchmarks=['general_fc', 'tau2_bench'],
+        work_dir=str(tmp_path / 'agent'),
+    )
+
+    def fake_isolated(task_type, submitted, resolver, *, progress_callback, cancel_event):
+        assert task_type == 'agent'
+        assert resolver('test-key') == 'secret'
+        progress_callback({'event': 'plan', 'total_benchmarks': 2})
+        progress_callback(
+            {
+                'event': 'benchmark_started',
+                'benchmark_id': 'general_fc',
+                'benchmark_index': 1,
+                'total_benchmarks': 2,
+            }
+        )
+        progress_callback(
+            {
+                'event': 'benchmark_completed',
+                'benchmark_id': 'general_fc',
+                'benchmark_index': 1,
+                'total_benchmarks': 2,
+                'result': {'summary': {'score': 1.0}},
+            }
+        )
+        progress_callback(
+            {
+                'event': 'benchmark_started',
+                'benchmark_id': 'tau2_bench',
+                'benchmark_index': 2,
+                'total_benchmarks': 2,
+            }
+        )
+        started.set()
+        assert cancel_event.wait(timeout=2)
+        assert release.wait(timeout=2)
+        raise IsolatedTaskCancelled('cancelled')
+
+    monkeypatch.setattr('evalscope.agent_api.jobs.run_isolated_task', fake_isolated)
+    job_id = manager.submit_task('agent', config, lambda _: 'secret')
+    assert started.wait(timeout=2)
+
+    assert manager.cancel(job_id) is True
+    assert manager.status(job_id, refresh=False).status == 'cancellation_requested'
+    assert manager.cancel(job_id) is True
+    release.set()
+    manager._futures[job_id].result(timeout=2)
+
+    job = manager.status(job_id, refresh=False)
+    assert job.status == 'cancelled'
+    assert [state.status for state in job.benchmarks] == ['completed', 'cancelled']
+    assert job.result is not None
+    assert job.result.status == 'cancelled'
+    assert job.result.summary == {'general_fc': {'score': 1.0}}
+    assert job.progress.current == 1
+    assert job.progress.total == 2
+    assert job.progress.percent == 50.0
+
+
+def test_running_performance_cancellation_returns_partial_result(monkeypatch, tmp_path) -> None:
+    manager = EvaluationJobManager(max_workers=1)
+    started = threading.Event()
+    config = PerformanceTestConfig(
+        target=PerformanceTarget(
+            model_id='test-model',
+            api_url='https://example.test/v1',
+            credential_ref='test-key',
+        ),
+        number=10,
+        parallel=1,
+        output_dir=str(tmp_path / 'performance'),
+    )
+
+    def fake_isolated(task_type, submitted, resolver, *, progress_callback=None, cancel_event):
+        assert task_type == 'performance'
+        started.set()
+        assert cancel_event.wait(timeout=2)
+        raise IsolatedTaskCancelled('cancelled')
+
+    monkeypatch.setattr('evalscope.agent_api.jobs.run_isolated_task', fake_isolated)
+    job_id = manager.submit_task('performance', config, lambda _: 'secret')
+    assert started.wait(timeout=2)
+
+    assert manager.cancel(job_id) is True
+    manager._futures[job_id].result(timeout=2)
+
+    job = manager.status(job_id, refresh=False)
+    assert job.status == 'cancelled'
+    assert job.result is not None
+    assert job.result.status == 'cancelled'
+    assert job.result.metrics_partial is True
+    assert job.progress.current == 0
+    assert job.progress.total == 10
